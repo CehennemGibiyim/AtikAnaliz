@@ -198,13 +198,17 @@ function PM({v,set,min=1,max=200,suf=""}){
 // ─── MUM GRAFİK ──────────────────────────────────────────
 function Chart({pair,interval}){
   const [data, setData] = useState(null);
+  const [zoom, setZoom] = useState(60);
+  const [offset, setOffset] = useState(0);
+  const [crosshair, setCrosshair] = useState(null);
+  const svgRef = useRef(null);
+  const dragRef = useRef({isDragging:false, startX:0, startOffset:0});
 
   useEffect(() => {
     if (!pair || !interval) return;
     setData(null);
-    // Yalnızca gerçek veri çek
     let alive = true;
-    fetchCandles(pair, interval, 60).then(cd => {
+    fetchCandles(pair, interval, 150).then(cd => {
       if (!alive || !cd) return;
       const ind = calcInd(cd);
       if (ind) setData({c:cd,i:ind,live:true});
@@ -218,7 +222,11 @@ function Chart({pair,interval}){
 
   // ── SVG hesaplama ──
   const W=336, PH=172, IH=50, TH=PH+IH*3+8;
-  const sl = candles.slice(-42);
+  const total = candles.length;
+  const cOff = Math.max(0, Math.min(offset, total - 20));
+  const sIdx = Math.max(0, total - zoom - cOff);
+  const eIdx = total - cOff;
+  const sl = candles.slice(sIdx, eIdx);
   const cw = (W-8)/sl.length;
 
   const maxH = sl.reduce((a,m)=>a>m.h?a:m.h, -Infinity);
@@ -230,11 +238,11 @@ function Chart({pair,interval}){
 
   const p1=PH+2, p2=PH+IH+4, p3=PH+IH*2+6;
 
-  const t42 = a => (a||[]).slice(-42);
-  const kK=t42(ind.kdj.K),kD=t42(ind.kdj.D),kJ=t42(ind.kdj.J);
-  const srK=t42(ind.sr.k).map(v=>v??50), srD=t42(ind.sr.d).map(v=>v??50);
-  const mDif=t42(ind.macd.dif), mDea=t42(ind.macd.dea), mHist=t42(ind.macd.hist);
-  const e9=t42(ind.e9), e21=t42(ind.e21), bbArr=t42(ind.bb);
+  const tZ = a => (a||[]).slice(sIdx, eIdx);
+  const kK=tZ(ind.kdj.K),kD=tZ(ind.kdj.D),kJ=tZ(ind.kdj.J);
+  const srK=tZ(ind.sr.k).map(v=>v??50), srD=tZ(ind.sr.d).map(v=>v??50);
+  const mDif=tZ(ind.macd.dif), mDea=tZ(ind.macd.dea), mHist=tZ(ind.macd.hist);
+  const e9=tZ(ind.e9), e21=tZ(ind.e21), bbArr=tZ(ind.bb);
 
   const finArr = a => a.filter(v=>v!=null&&isFinite(v));
   const kAll=finArr([...kK,...kD,...kJ]);
@@ -266,7 +274,33 @@ function Chart({pair,interval}){
         <span style={{fontSize:8,fontWeight:700,color:live?R.green:R.yellow}}>{live?"● Binance":"● Simüle"}</span>
       </div>
 
-      <svg width={W} height={TH} style={{display:"block"}}>
+      <svg ref={svgRef} width={W} height={TH} style={{display:"block",cursor:"crosshair",touchAction:"none"}}
+           onWheel={e=>{ const d=e.deltaY>0?4:-4; setZoom(z=>Math.max(20,Math.min(total,z+d))); setCrosshair(null); }}
+           onMouseDown={e=>{ dragRef.current={isDragging:true, startX:e.clientX, startOffset:offset}; setCrosshair(null); }}
+           onMouseMove={e=>{
+             if(dragRef.current.isDragging) {
+               const dx = e.clientX - dragRef.current.startX;
+               const shift = Math.round(dx / cw);
+               setOffset(Math.max(0, Math.min(total-20, dragRef.current.startOffset + shift)));
+               setCrosshair(null); return;
+             }
+             if(!svgRef.current) return;
+             const r = svgRef.current.getBoundingClientRect();
+             const x = e.clientX - r.left; const y = e.clientY - r.top;
+             const i = Math.floor((x-4)/cw);
+             if(i>=0 && i<sl.length) setCrosshair({x:4+i*cw+cw/2, y, c:sl[i]}); else setCrosshair(null);
+           }}
+           onMouseUp={()=>{ dragRef.current.isDragging=false; }}
+           onMouseLeave={()=>{ dragRef.current.isDragging=false; setCrosshair(null); }}
+           onTouchStart={e=>{ const t=e.touches[0]; dragRef.current={isDragging:true, startX:t.clientX, startOffset:offset}; setCrosshair(null); }}
+           onTouchMove={e=>{
+             if(!dragRef.current.isDragging) return;
+             const dx = e.touches[0].clientX - dragRef.current.startX;
+             const shift = Math.round(dx / cw);
+             setOffset(Math.max(0, Math.min(total-20, dragRef.current.startOffset + shift)));
+           }}
+           onTouchEnd={()=>{ dragRef.current.isDragging=false; }}
+      >
         <rect width={W} height={PH} fill="#070d1a"/>
         {[.2,.4,.6,.8].map(p=><line key={p} x1="4" y1={PH*p} x2={W-4} y2={PH*p} stroke={R.b} strokeWidth="0.4"/>)}
 
@@ -326,6 +360,18 @@ function Chart({pair,interval}){
         <text x="4" y={p3+10} fill="#fbbf24" fontSize="8" fontFamily="monospace">DIF:{(mDif.slice(-1)[0]||0).toFixed(4)}</text>
         <text x="108" y={p3+10} fill="#f472b6" fontSize="8" fontFamily="monospace">DEA:{(mDea.slice(-1)[0]||0).toFixed(4)}</text>
         <text x="218" y={p3+10} fill={(mHist.slice(-1)[0]||0)>=0?R.green:R.red} fontSize="8" fontFamily="monospace">HIST:{(mHist.slice(-1)[0]||0).toFixed(4)}</text>
+
+        {/* Crosshair */}
+        {crosshair&&(
+          <g>
+            <line x1={crosshair.x} y1={0} x2={crosshair.x} y2={TH} stroke="#ffffff" strokeWidth="0.5" strokeDasharray="3,3" opacity="0.6"/>
+            <line x1={0} y1={crosshair.y} x2={W} y2={crosshair.y} stroke="#ffffff" strokeWidth="0.5" strokeDasharray="3,3" opacity="0.6"/>
+            <rect x="4" y="4" width={W-8} height="12" fill="#070d1add" rx="2"/>
+            <text x="8" y="13" fill="#fff" fontSize="8" fontFamily="monospace" fontWeight="bold">
+              {"O:"}{pFmt(crosshair.c.o)} {"H:"}{pFmt(crosshair.c.h)} {"L:"}{pFmt(crosshair.c.l)} {"C:"}{pFmt(crosshair.c.c)}
+            </text>
+          </g>
+        )}
       </svg>
     </div>
   );
@@ -395,9 +441,11 @@ function SModal({sig,onClose}){
         {/* Grafik */}
         {tab==="chart"&&<>
           <Chart pair={sig.pair} interval={sig.interval}/>
-          <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginTop:10}}>
+          <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginTop:10,marginBottom:10}}>
             {[["Hedef",`+%${sig.tp}`,R.green],["Stop",`-%${sig.sl}`,R.red],["Güç",`%${sig.str}`,col],["K/R",`1:${(+sig.tp/+sig.sl).toFixed(1)}`,R.orange]].map(([l,v,c],i)=><div key={i} style={{background:R.card,borderRadius:10,padding:"8px 12px"}}><div style={{fontSize:9,color:R.dim2,marginBottom:2}}>{l}</div><div style={{fontSize:15,fontWeight:800,color:c,fontFamily:"monospace"}}>{v}</div></div>)}
           </div>
+          {/* İndikatör Sinyalleri (Grafik Altı) */}
+          {(sig.indList||[]).slice(0,8).map((v,i)=><div key={i} style={{background:R.card,borderRadius:9,padding:"8px 12px",marginBottom:5,display:"flex",alignItems:"center",gap:8}}><span style={{fontSize:12}}>{isBull?"🟢":"🔴"}</span><span style={{fontSize:10,color:R.text,fontWeight:700}}>{v}:</span><span style={{fontSize:10,color:R.dim2}}>{isBull?"Yükseliş":"Düşüş"} sinyali</span></div>)}
         </>}
         {/* Analiz */}
         {tab==="analysis"&&<>
@@ -485,7 +533,7 @@ function AnaSayfa(){
 }
 
 function Sinyaller(){
-  const {settings,addNotif}=useApp();
+  const {settings,addNotif,sigTick}=useApp();
   const [liste,setListe]=useState([]);
   const [secili,setSecili]=useState(null);
   const [filtre,setFiltre]=useState("TÜMÜ");
@@ -528,7 +576,7 @@ function Sinyaller(){
     setYukl(false);
   };
 
-  useEffect(()=>{uret();},[]);
+  useEffect(()=>{uret();},[sigTick]);
   useEffect(()=>{const t=setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(t);},[]);
 
   // Canlı fiyat güncelle
@@ -685,7 +733,7 @@ function Portfoy(){
 }
 
 function Ayarlar(){
-  const {settings,setSetting,addNotif}=useApp();
+  const {settings,setSetting,saveSettings,addNotif}=useApp();
   const [saved,setSaved]=useState(false);
   const [started,setStarted]=useState(false);
   const [catTab,setCatTab]=useState("Osilatör");
@@ -694,7 +742,7 @@ function Ayarlar(){
   const set=(k,v)=>setSetting(k,v);
   const indToggle=k=>setSetting("ind",{...settings.ind,[k]:!settings.ind[k]});
   const prvSnd=name=>{try{if(!actx.current)actx.current=new(window.AudioContext||window.webkitAudioContext)();playSnd(name,actx.current);}catch{}};
-  const save=()=>{setSaved(true);setTimeout(()=>setSaved(false),2000);};
+  const save=()=>{if(saveSettings) saveSettings(); setSaved(true);setTimeout(()=>setSaved(false),2000);};
   const start=()=>{setStarted(true);addNotif({type:"INFO",title:"🚀 Sinyaller Başlatıldı!",body:`${settings.exchange} · ${settings.interval} · ${aktif.length} indikatör aktif`});setTimeout(()=>setStarted(false),3000);};
   const share=async()=>{const u=window.location.href;if(navigator.share){try{await navigator.share({title:"ATİK ANALİZ",text:"Vadeli İşlem Platformu 🚀",url:u});return;}catch{}}try{await navigator.clipboard.writeText(u);addNotif({type:"INFO",title:"📋 Kopyalandı!",body:"Link panoya kopyalandı"});}catch{}};
   return(
@@ -804,16 +852,21 @@ function ATIKAnaliz(){
   const [pulse,setPulse]=useState(true);
   const [btc,setBtc]=useState({price:84200,change:0});
   const [badge,setBadge]=useState(0);
-  const [settings,setSettings]=useState({exchange:"Binance",apiKey:"",apiSecret:"",leverage:10,capital:50,interval:"15m",notif:true,sound:true,telegram:false,msnSound:"Message",autopilot:false,tpPct:5,slPct:2,ind:{...DEF_IND}});
+  const defSet = {exchange:"Binance",apiKey:"",apiSecret:"",leverage:10,capital:50,interval:"15m",notif:true,sound:true,telegram:false,msnSound:"Message",autopilot:false,tpPct:5,slPct:2,ind:{...DEF_IND}};
+  const [settings,setSettings]=useState(()=>{try{const s=localStorage.getItem("atik_set");if(s)return{...defSet,...JSON.parse(s)};}catch{}return defSet;});
+  const [sigTick,setSigTick]=useState(0); // Sinyal yenileme tetikleyicisi
   const [trades,setTrades]=useState([]);
   const [notifs,setNotifs]=useState([]);
 
+  useEffect(()=>{try{localStorage.setItem("atik_set",JSON.stringify(settings));}catch{}},[settings]);
+
   const setSetting=(k,v)=>setSettings(s=>({...s,[k]:v}));
+  const saveSettings=()=>{try{localStorage.setItem("atik_set",JSON.stringify(settings));}catch{}setSigTick(x=>x+1);};
   const addTrade=t=>setTrades(p=>[t,...p]);
   const closeTrade=id=>setTrades(p=>p.map(t=>t.id===id?{...t,closed:true,closedAt:Date.now()}:t));
   const addNotif=n=>{setNotifs(p=>[{...n,id:Date.now(),ts:Date.now()},...p.slice(0,19)]);if(tab!=="signals")setBadge(b=>b+1);};
 
-  const store={settings,setSetting,trades,addTrade,closeTrade,notifs,addNotif};
+  const store={settings,setSetting,saveSettings,sigTick,trades,addTrade,closeTrade,notifs,addNotif};
 
   // BTC canlı
   useEffect(()=>{
