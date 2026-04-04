@@ -1,1622 +1,881 @@
-// eslint-disable-next-line no-unused-vars
-import { useState, useEffect, useRef, useCallback } from "react";
-import { getAllPrices, get24hrStats, getCandlesticks } from './api/binance';
-import AuthSettings from './components/AuthSettings';
-import RealTradingPanel from './components/RealTradingPanel';
-import RiskManager from './components/RiskManager';
-import NotificationSystem from './components/NotificationSystem';
-import AdvancedChart from './components/AdvancedChart';
-import MLSignalPanel from './components/MLSignalPanel';
-import MobileOptimization from './components/MobileOptimization';
+import { useState, useEffect, useRef, createContext, useContext, useMemo } from "react";
 
-/* ══════════════════════════════════════════
-   GLOBAL STYLES
-══════════════════════════════════════════ */
-const G = () => (
-  <style>{`
-    @import url('https://fonts.googleapis.com/css2?family=Nunito:wght@400;600;700;800;900&family=JetBrains+Mono:wght@400;600;700&display=swap');
-    *{box-sizing:border-box;margin:0;padding:0;}
-    :root{
-      --bg0:#0b0e17;--bg1:#111520;--bg2:#161b2e;--bg3:#1c2340;
-      --green:#0ecb81;--red:#f6465d;--blue:#1890ff;
-      --yellow:#f0b90b;--purple:#a78bfa;--cyan:#06b6d4;
-      --text:#eaecef;--muted:#848e9c;--border:#2b3158;
-    }
-    body{background:var(--bg0);font-family:'Nunito',sans-serif;color:var(--text);overflow-x:hidden;}
-    ::-webkit-scrollbar{width:3px;height:3px;}
-    ::-webkit-scrollbar-track{background:transparent;}
-    ::-webkit-scrollbar-thumb{background:var(--border);border-radius:2px;}
-    input,select{outline:none;font-family:'Nunito',sans-serif;}
-    input:focus,select:focus{border-color:var(--green)!important;box-shadow:0 0 0 2px #0ecb8115;}
-    @keyframes fadeUp{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:translateY(0)}}
-    @keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.3;transform:scale(.85)}}
-    @keyframes blink{0%,100%{opacity:1}50%{opacity:0}}
-    @keyframes shimmer{0%{background-position:-200% 0}100%{background-position:200% 0}}
-    @keyframes glow{0%,100%{box-shadow:0 0 8px #0ecb8140}50%{box-shadow:0 0 20px #0ecb8180}}
-    .fade-up{animation:fadeUp .35s ease both;}
-    .card{transition:transform .18s ease,box-shadow .18s ease;}
-    .card:hover{transform:translateY(-2px);box-shadow:0 6px 28px rgba(14,203,129,.10);}
-    .card:active{transform:translateY(0);}
-    input::placeholder{color:var(--muted);}
-    select option{background:var(--bg2);}
-    button{font-family:'Nunito',sans-serif;}
-    button:active{transform:scale(.97);}
-  `}</style>
-);
-
-/* ══════════════════════════════════════════
-   SOUND ENGINE
-══════════════════════════════════════════ */
-const SND = {
-  _ctx: null,
-  ctx() { if (!this._ctx) this._ctx = new (window.AudioContext || window.webkitAudioContext)(); return this._ctx; },
-  play(type) {
-    try {
-      const c = this.ctx(), o = c.createOscillator(), g = c.createGain();
-      o.connect(g); g.connect(c.destination);
-      const m = {
-        tick:   {f:[1200],d:.04,t:"square",v:.1},
-        buy:    {f:[440,554,659],d:.09,t:"triangle",v:.28},
-        sell:   {f:[659,554,440],d:.09,t:"triangle",v:.28},
-        alarm:  {f:[880,1100,880,1100],d:.07,t:"sine",v:.35},
-        notify: {f:[523,659],d:.1,t:"sine",v:.2},
-      };
-      const cfg = m[type] || m.tick;
-      o.type = cfg.t;
-      const now = c.currentTime;
-      cfg.f.forEach((f, i) => o.frequency.setValueAtTime(f, now + i * cfg.d));
-      g.gain.setValueAtTime(cfg.v, now);
-      g.gain.exponentialRampToValueAtTime(.001, now + cfg.f.length * cfg.d + .05);
-      o.start(now); o.stop(now + cfg.f.length * cfg.d + .1);
-    } catch(e) {}
-  }
+// ─── Tema ───────────────────────────────────────────────
+const R = {
+  bg:"#060b16", card:"#0c1422", card2:"#101d30", b:"#182a3e", b2:"#1e3450",
+  neon:"#00e5c8", blue:"#00aacc", purple:"#8b5cf6", orange:"#f59e0b",
+  red:"#f43f5e", green:"#10b981", yellow:"#fbbf24",
+  text:"#e2eaf5", dim:"#3d5268", dim2:"#607a96",
 };
 
-/* ══════════════════════════════════════════
-   DATA ENGINE
-══════════════════════════════════════════ */
-const COINS_BASE = [
-  {s:"BTC",p:67200},{s:"ETH",p:3420},{s:"SOL",p:167},{s:"BNB",p:583},
-  {s:"XRP",p:.621},{s:"ADA",p:.481},{s:"DOGE",p:.182},{s:"AVAX",p:42.5},
-  {s:"OP",p:.1208},{s:"DOT",p:8.6},{s:"LINK",p:18.2},{s:"MATIC",p:.923},
-  {s:"ARB",p:.95},{s:"SUI",p:3.82},{s:"TRX",p:.132},{s:"LTC",p:92.4},
-];
+// ─── Yardımcılar ────────────────────────────────────────
+const rnd = (a,b) => Math.random()*(b-a)+a;
+const ageFmt = ms => { const s=~~(ms/1000),m=~~(s/60),h=~~(m/60); return h?`${h}s`:m?`${m}dk`:`${s}sn`; };
+const pFmt = v => { if(!v||isNaN(v)) return "0.00"; return v>=1000?v.toLocaleString("en-US",{maximumFractionDigits:1}):v>=1?v.toFixed(3):v.toFixed(6); };
 
-// Real-time price cache
-let priceCache = {};
-let statsCache = {};
+// ─── Sabitler ────────────────────────────────────────────
+const PAIRS = ["BTC/USDT","ETH/USDT","SOL/USDT","BNB/USDT","XRP/USDT","AVAX/USDT","DOGE/USDT","LINK/USDT","DOT/USDT","ADA/USDT"];
+const DF = {"BTC/USDT":84200,"ETH/USDT":3180,"SOL/USDT":148,"BNB/USDT":598,"XRP/USDT":0.512,"AVAX/USDT":29.4,"DOGE/USDT":0.163,"LINK/USDT":13.2,"DOT/USDT":7.1,"ADA/USDT":0.44};
+const PC = {"BTC/USDT":"#f7931a","ETH/USDT":"#627eea","BNB/USDT":"#f3ba2f","SOL/USDT":"#9945ff","XRP/USDT":"#00aae4","AVAX/USDT":"#e84142","DOGE/USDT":"#c2a633","LINK/USDT":"#2a5ada","DOT/USDT":"#e6007a","ADA/USDT":"#0033ad"};
+const BORSALAR = ["Binance","Bybit","OKX","KuCoin"];
+const ZAMANLAR = ["1m","3m","5m","15m","30m","1h","2h","4h","1d","1w"];
+const MSN = ["Nudge","Online","Message","Offline","Alarm","Buzz","Wink","Handshake"];
+const TUM_IND = {
+  "Trend":["EMA","SMA","WMA","TEMA","Ichimoku","PSAR","SuperTrend","HullMA","VWAP","DEMA"],
+  "Osilatör":["RSI","KDJ","Stochastic","CCI","Williams%R","MFI","ROC","Momentum","DPO","Aroon"],
+  "Hacim":["MACD","OBV","ADX","CMF","ForceIndex","EaseOfMov","VWMA","KVO","NVI","VolumProfile"],
+  "Volatilite":["BB","ATR","Keltner","Donchian","StdDev","HistVol","UI","VIX","NATR","RVI"],
+  "Özel":["UltimateOsc","PivotPoints","FibRetr","ZigZag","ElliottWave","GannFan","Andrews","TDST","Heikin","Renko"],
+};
+const DEF_IND = {RSI:true,MACD:true,BB:true,EMA:true,KDJ:true,Stochastic:false,ADX:false,CCI:false,Ichimoku:false,VWAP:false,ATR:false,SMA:false,WMA:false,DEMA:false,TEMA:false,PSAR:false,SuperTrend:false,HullMA:false,OBV:false,CMF:false,ForceIndex:false,EaseOfMov:false,VWMA:false,KVO:false,NVI:false,VolumProfile:false,Keltner:false,Donchian:false,StdDev:false,HistVol:false,UI:false,VIX:false,NATR:false,RVI:false,"Williams%R":false,MFI:false,ROC:false,Momentum:false,DPO:false,Aroon:false,UltimateOsc:false,PivotPoints:false,FibRetr:false,ZigZag:false,ElliottWave:false,GannFan:false,Andrews:false,TDST:false,Heikin:false,Renko:false};
 
-// Generate realistic OHLCV candle data (fallback)
-function genCandles(baseP, count = 80, interval = "15m") {
-  const candles = [];
-  let price = baseP * (0.92 + Math.random() * 0.16);
-  const volatility = baseP > 1000 ? 0.008 : baseP > 100 ? 0.012 : baseP > 1 ? 0.018 : 0.025;
-  const trend = (Math.random() - 0.48) * 0.003;
+const Ctx = createContext(null);
+const useApp = () => useContext(Ctx);
 
-  for (let i = 0; i < count; i++) {
-    const drift = trend + (Math.random() - 0.5) * volatility * 2;
-    const open = price;
-    price *= (1 + drift);
-    const high = Math.max(open, price) * (1 + Math.random() * volatility * 0.8);
-    const low  = Math.min(open, price) * (1 - Math.random() * volatility * 0.8);
-    const close = price;
-    const vol = baseP * (200 + Math.random() * 800) * (1 + Math.abs(drift) * 20);
-    candles.push({ t: i, o: open, h: high, l: low, c: close, v: vol });
-  }
-  return candles;
-}
-
-// Fetch real candle data
-async function fetchCandles(symbol, interval, count) {
+// ─── API ─────────────────────────────────────────────────
+async function fetchPrices() {
   try {
-    const candles = await getCandlesticks(symbol, interval, count);
-    if (candles.length > 0) {
-      return candles;
-    }
-    // Fallback to generated data
-    const basePrice = priceCache[symbol] || 100;
-    return genCandles(basePrice, count, interval);
-  } catch (error) {
-    console.error('Error fetching candles:', error);
-    const basePrice = priceCache[symbol] || 100;
-    return genCandles(basePrice, count, interval);
-  }
+    const r = await fetch("https://api.binance.com/api/v3/ticker/24hr", {signal: AbortSignal.timeout(5000)});
+    const d = await r.json();
+    const out = {};
+    if (Array.isArray(d)) d.forEach(t => { const p=t.symbol.replace("USDT","/USDT"); if(PAIRS.includes(p)) out[p]={price:+t.lastPrice,change:+t.priceChangePercent}; });
+    return Object.keys(out).length ? out : null;
+  } catch { return null; }
 }
 
-// RSI
-function calcRSI(closes, period = 14) {
-  if (closes.length < period + 1) return closes.map(() => 50);
-  const rsi = [];
-  let gains = 0, losses = 0;
-  for (let i = 1; i <= period; i++) {
-    const diff = closes[i] - closes[i-1];
-    if (diff > 0) gains += diff; else losses -= diff;
-  }
-  let avgG = gains / period, avgL = losses / period;
-  rsi.length = period;
-  rsi.fill(50);
-  for (let i = period; i < closes.length; i++) {
-    const diff = closes[i] - closes[i-1];
-    const g = diff > 0 ? diff : 0, l = diff < 0 ? -diff : 0;
-    avgG = (avgG * (period-1) + g) / period;
-    avgL = (avgL * (period-1) + l) / period;
-    rsi.push(avgL === 0 ? 100 : 100 - 100 / (1 + avgG / avgL));
-  }
-  return rsi;
+async function fetchCandles(pair, interval, limit) {
+  try {
+    const sym = pair.replace("/","");
+    const r = await fetch(`https://api.binance.com/api/v3/klines?symbol=${sym}&interval=${interval}&limit=${limit}`, {signal: AbortSignal.timeout(6000)});
+    const d = await r.json();
+    if (!Array.isArray(d) || d.length < 20) return null;
+    return d.map(k => ({o:+k[1],h:+k[2],l:+k[3],c:+k[4],v:+k[5]}));
+  } catch { return null; }
 }
 
-// Stochastic RSI
-function calcStochRSI(closes, period = 14, kPeriod = 3, dPeriod = 3) {
-  const rsi = calcRSI(closes, period);
-  const stochK = [], stochD = [];
-  for (let i = 0; i < rsi.length; i++) {
-    if (i < period) { stochK.push(50); stochD.push(50); continue; }
-    const window = rsi.slice(i - period + 1, i + 1);
-    const minR = Math.min(...window), maxR = Math.max(...window);
-    stochK.push(maxR === minR ? 50 : ((rsi[i] - minR) / (maxR - minR)) * 100);
-    if (i >= period + kPeriod - 1) {
-      stochD.push(stochK.slice(-dPeriod).reduce((a,b)=>a+b,0)/dPeriod);
-    } else stochD.push(50);
-  }
-  // Smooth K
-  const smoothK = [];
-  for (let i = 0; i < stochK.length; i++) {
-    if (i < kPeriod - 1) smoothK.push(50);
-    else smoothK.push(stochK.slice(i-kPeriod+1,i+1).reduce((a,b)=>a+b,0)/kPeriod);
-  }
-  return { k: smoothK, d: stochD };
-}
-
-// EMA
-function calcEMA(data, period) {
-  const k = 2 / (period + 1);
-  const ema = [data[0]];
-  for (let i = 1; i < data.length; i++) ema.push(data[i] * k + ema[i-1] * (1-k));
-  return ema;
-}
-
-// MACD
-function calcMACD(closes) {
-  const ema12 = calcEMA(closes, 12), ema26 = calcEMA(closes, 26);
-  const macd = closes.map((_,i) => ema12[i] - ema26[i]);
-  const signal = calcEMA(macd, 9);
-  const hist = macd.map((v,i) => v - signal[i]);
-  return { macd, signal, hist };
-}
-
-// Bollinger Bands
-function calcBB(closes, period=20, mult=2) {
-  return closes.map((_,i) => {
-    if (i < period-1) return {mid:closes[i],upper:closes[i],lower:closes[i]};
-    const slice = closes.slice(i-period+1, i+1);
-    const avg = slice.reduce((a,b)=>a+b,0)/period;
-    const std = Math.sqrt(slice.reduce((s,v)=>s+(v-avg)**2,0)/period);
-    return {mid:avg, upper:avg+mult*std, lower:avg-mult*std};
+// ─── Simüle Mum ──────────────────────────────────────────
+function mkCandles(base, n, bias) {
+  let f = base || 100;
+  return Array.from({length:n}, () => {
+    const vol = f * rnd(0.003, 0.016);
+    const move = bias ? rnd(-0.2, 0.7) : rnd(-0.7, 0.2);
+    const o=f, c=f+vol*move;
+    f = c;
+    return {o, h:Math.max(o,c)+vol*rnd(0.05,0.25), l:Math.min(o,c)-vol*rnd(0.05,0.25), c, v:rnd(5e5,5e7)};
   });
 }
 
-// KDJ
-function calcKDJ(candles, period=9) {
-  const K=[], D=[], J=[];
-  let k=50, d=50;
-  for (let i=0; i<candles.length; i++) {
-    if (i < period-1) { K.push(50);D.push(50);J.push(50);continue; }
-    const slice = candles.slice(i-period+1, i+1);
-    const high = Math.max(...slice.map(c=>c.h));
-    const low  = Math.min(...slice.map(c=>c.l));
-    const rsv  = high===low ? 50 : (candles[i].c - low)/(high-low)*100;
-    k = k * 2/3 + rsv * 1/3;
-    d = d * 2/3 + k   * 1/3;
-    K.push(k); D.push(d); J.push(3*k - 2*d);
-  }
-  return {K,D,J};
-}
-
-// Interval → volatility multiplier & candle count
-const IV_CFG = {
-  "1m":  { vol: 2.2, candles: 80, tp: 0.008, sl: 0.005, label: "1 Dakika" },
-  "5m":  { vol: 1.6, candles: 80, tp: 0.012, sl: 0.007, label: "5 Dakika" },
-  "15m": { vol: 1.0, candles: 80, tp: 0.020, sl: 0.010, label: "15 Dakika" },
-  "1h":  { vol: 0.7, candles: 80, tp: 0.030, sl: 0.015, label: "1 Saat" },
-  "4h":  { vol: 0.5, candles: 80, tp: 0.045, sl: 0.022, label: "4 Saat" },
-  "1d":  { vol: 0.3, candles: 60, tp: 0.070, sl: 0.035, label: "1 Gün" },
-};
-
-// Indicator → signal scoring logic
-function scoreByIndicator(indicator, rsi, stoch, macdData, kdj, bb, closes) {
-  const lastRSI  = rsi[rsi.length-1];
-  const lastK    = stoch.k[stoch.k.length-1];
-  const lastD    = stoch.d[stoch.d.length-1];
-  const lastHist = macdData.hist[macdData.hist.length-1];
-  const lastMACD = macdData.macd[macdData.macd.length-1];
-  const lastSig  = macdData.signal[macdData.signal.length-1];
-  const lastKDJ_K = kdj.K[kdj.K.length-1];
-  const lastKDJ_D = kdj.D[kdj.D.length-1];
-  const lastKDJ_J = kdj.J[kdj.J.length-1];
-  const lastBB   = bb[bb.length-1];
-  const lastClose = closes[closes.length-1];
-
-  let ls = 50, ss = 50;
-
-  if (indicator === "RSI") {
-    // Pure RSI: oversold/overbought
-    if (lastRSI < 30)      { ls = 72 + (30 - lastRSI) * 1.2; ss = 100 - ls; }
-    else if (lastRSI < 40) { ls = 62 + (40 - lastRSI) * 0.8; ss = 100 - ls; }
-    else if (lastRSI > 70) { ss = 72 + (lastRSI - 70) * 1.2; ls = 100 - ss; }
-    else if (lastRSI > 60) { ss = 62 + (lastRSI - 60) * 0.8; ls = 100 - ss; }
-    else { ls = 48 + Math.random() * 8; ss = 100 - ls; }
-
-  } else if (indicator === "STOCHRSI") {
-    // StochRSI cross signals
-    if (lastK < 20 && lastK > lastD)      { ls = 78 + Math.random() * 16; ss = 100 - ls; }
-    else if (lastK < 20)                  { ls = 65 + Math.random() * 12; ss = 100 - ls; }
-    else if (lastK > 80 && lastK < lastD) { ss = 78 + Math.random() * 16; ls = 100 - ss; }
-    else if (lastK > 80)                  { ss = 65 + Math.random() * 12; ls = 100 - ss; }
-    else if (lastK > lastD && lastK < 50) { ls = 60 + Math.random() * 14; ss = 100 - ls; }
-    else if (lastK < lastD && lastK > 50) { ss = 60 + Math.random() * 14; ls = 100 - ss; }
-    else { ls = 48 + Math.random() * 8; ss = 100 - ls; }
-
-  } else if (indicator === "MACD") {
-    // MACD histogram + crossover
-    if (lastHist > 0 && lastMACD > lastSig) {
-      const strength = Math.min(Math.abs(lastHist) / (Math.abs(lastMACD) || 1) * 60, 25);
-      ls = 65 + strength; ss = 100 - ls;
-    } else if (lastHist < 0 && lastMACD < lastSig) {
-      const strength = Math.min(Math.abs(lastHist) / (Math.abs(lastMACD) || 1) * 60, 25);
-      ss = 65 + strength; ls = 100 - ss;
-    } else if (lastHist > 0) { ls = 58 + Math.random() * 10; ss = 100 - ls; }
-    else { ss = 58 + Math.random() * 10; ls = 100 - ss; }
-
-  } else if (indicator === "KDJ") {
-    // KDJ J line extremes & cross
-    if (lastKDJ_J < 10 && lastKDJ_K > lastKDJ_D)      { ls = 80 + Math.random() * 15; ss = 100 - ls; }
-    else if (lastKDJ_J < 20)                            { ls = 68 + Math.random() * 12; ss = 100 - ls; }
-    else if (lastKDJ_J > 90 && lastKDJ_K < lastKDJ_D)  { ss = 80 + Math.random() * 15; ls = 100 - ss; }
-    else if (lastKDJ_J > 80)                            { ss = 68 + Math.random() * 12; ls = 100 - ss; }
-    else if (lastKDJ_K > lastKDJ_D && lastKDJ_J < 60)  { ls = 60 + Math.random() * 14; ss = 100 - ls; }
-    else if (lastKDJ_K < lastKDJ_D && lastKDJ_J > 40)  { ss = 60 + Math.random() * 14; ls = 100 - ss; }
-    else { ls = 48 + Math.random() * 8; ss = 100 - ls; }
-
-  } else if (indicator === "BB") {
-    // Bollinger Band squeeze/breakout
-    
-    if (lastClose < lastBB.lower)        { ls = 75 + Math.random() * 18; ss = 100 - ls; }
-    else if (lastClose > lastBB.upper)   { ss = 75 + Math.random() * 18; ls = 100 - ss; }
-    else if (lastClose < lastBB.mid && lastClose > lastBB.lower * 1.005) { ls = 58 + Math.random() * 12; ss = 100 - ls; }
-    else if (lastClose > lastBB.mid)     { ss = 58 + Math.random() * 12; ls = 100 - ss; }
-    else { ls = 48 + Math.random() * 8; ss = 100 - ls; }
-  }
-
-  return { ls: Math.max(10, Math.min(95, ls)), ss: Math.max(10, Math.min(95, ss)) };
-}
-
-// Generate full analysis with real data
-async function analyzeCoins(interval = "15m", indicator = "STOCHRSI") {
-  const ivcfg = IV_CFG[interval] || IV_CFG["15m"];
-
+// ─── İndikatörler ────────────────────────────────────────
+function calcInd(candles) {
+  if (!candles || candles.length < 20) return null;
   try {
-    // Fetch real prices and stats
-    const prices = await getAllPrices();
-    const stats = await get24hrStats();
-    
-    // Update cache
-    prices.forEach(coin => {
-      priceCache[coin.s] = coin.price;
-    });
-    Object.assign(statsCache, stats);
+    const C=candles.map(c=>c.c), H=candles.map(c=>c.h), L=candles.map(c=>c.l), n=C.length;
+    const ema=(d,p)=>{const k=2/(p+1);return d.reduce((a,v,i)=>{a.push(i===0?v:v*k+a[i-1]*(1-k));return a;},[]);};
 
-    const analysisPromises = prices.map(async ({s, price}) => {
-      const change24 = stats[s]?.change24 || 0;
-      
-      // Fetch real candles
-      const candles = await fetchCandles(s, interval, ivcfg.candles);
-      const closes = candles.map(c => c.c);
-      
-      // Calculate indicators
-      const rsi = calcRSI(closes);
-      const stoch = calcStochRSI(closes);
-      const macdData = calcMACD(closes);
-      const bb = calcBB(closes);
-      const kdj = calcKDJ(candles);
+    // RSI
+    const rsi=[];
+    for(let i=0;i<n;i++){
+      if(i<14){rsi.push(null);continue;}
+      let g=0,l=0;
+      for(let j=i-13;j<=i;j++){const d=C[j]-C[j-1];d>0?g+=d:l-=d;}
+      rsi.push(100-100/(1+g/(l||0.001)));
+    }
 
-      // Score based on selected indicator
-      let { ls, ss } = scoreByIndicator(indicator, rsi, stoch, macdData, kdj, bb, closes);
+    // KDJ
+    let Kv=50,Dv=50;
+    const kK=[],kD=[],kJ=[];
+    for(let i=0;i<n;i++){
+      let hh=-Infinity,ll=Infinity;
+      for(let j=Math.max(0,i-8);j<=i;j++){if(H[j]>hh)hh=H[j];if(L[j]<ll)ll=L[j];}
+      const rsv=hh===ll?50:((C[i]-ll)/(hh-ll))*100;
+      Kv=(2/3)*Kv+(1/3)*rsv; Dv=(2/3)*Dv+(1/3)*Kv;
+      kK.push(Kv);kD.push(Dv);kJ.push(3*Kv-2*Dv);
+    }
 
-      const conf = Math.round(Math.max(ls, ss));
-      const isLong = ls >= ss;
-      const risk = conf > 82 ? "high" : conf > 67 ? "medium" : "low";
-      const tpPct = ivcfg.tp + Math.random() * ivcfg.tp * 0.5;
-      const slPct = ivcfg.sl + Math.random() * ivcfg.sl * 0.3;
-      const tp = price * (isLong ? 1 + tpPct : 1 - tpPct);
-      const sl = price * (isLong ? 1 - slPct : 1 + slPct);
-
-      return {
-        s, sym: `${s}/USDT`, price, change24,
-        ls: Math.round(ls), ss: Math.round(ss), conf,
-        dir: isLong ? "LONG" : "SHORT",
-        risk, tp, sl, candles, closes, rsi, stoch, macdData, bb, kdj,
-        vol: Math.round(stats[s]?.volume || Math.random() * 5000 + 500),
-        interval, indicator,
-      };
+    // StochRSI
+    const srK=[],srD=[];
+    rsi.forEach((v,i)=>{
+      const val=v??50;
+      const sl=rsi.slice(Math.max(0,i-13),i+1).filter(x=>x!=null);
+      if(!sl.length){srK.push(50);srD.push(50);return;}
+      const mx=sl.reduce((a,b)=>a>b?a:b,-Infinity), mn=sl.reduce((a,b)=>a<b?a:b,Infinity);
+      const sv=mx===mn?50:((val-mn)/(mx-mn))*100;
+      srK.push(sv);
+      srD.push(i>=2?(srK[i-2]+srK[i-1]+sv)/3:sv);
     });
 
-    const results = await Promise.all(analysisPromises);
-    return results.sort((a, b) => b.conf - a.conf);
-    
-  } catch (error) {
-    console.error('Error in analyzeCoins:', error);
-    // Fallback to mock data
-    return COINS_BASE.map(({s,p}) => {
-      const drift = (Math.random()-.49)*0.025 * ivcfg.vol;
-      priceCache[s] = (priceCache[s]||p) * (1 + drift*0.3);
-      const price = priceCache[s];
-      const change24 = (Math.random()-.46)*8;
+    // MACD
+    const e12=ema(C,12),e26=ema(C,26);
+    const mDif=e12.map((v,i)=>v-e26[i]);
+    const mDea=ema(mDif,9);
+    const mHist=mDif.map((v,i)=>v-mDea[i]);
 
-      const baseVol = p > 1000 ? 0.008 : p > 100 ? 0.012 : p > 1 ? 0.018 : 0.025;
-      const ivVol   = baseVol * ivcfg.vol;
-      const trend   = (Math.random() - 0.48) * 0.003;
-      let cp = price * (0.92 + Math.random() * 0.16);
-      const candles = Array.from({length: ivcfg.candles}, () => {
-        const d = trend + (Math.random() - 0.5) * ivVol * 2, o = cp;
-        cp *= (1 + d);
-        return { t: 0, o, h: Math.max(o,cp)*(1+Math.random()*ivVol*.8), l: Math.min(o,cp)*(1-Math.random()*ivVol*.8), c: cp, v: p*500 };
-      });
-
-      const closes   = candles.map(c => c.c);
-      const rsi      = calcRSI(closes);
-      const stoch    = calcStochRSI(closes);
-      const macdData = calcMACD(closes);
-      const bb       = calcBB(closes);
-      const kdj      = calcKDJ(candles);
-
-      let { ls, ss } = scoreByIndicator(indicator, rsi, stoch, macdData, kdj, bb, closes);
-
-      const conf    = Math.round(Math.max(ls, ss));
-      const isLong  = ls >= ss;
-      const risk    = conf > 82 ? "high" : conf > 67 ? "medium" : "low";
-      const tpPct   = ivcfg.tp + Math.random() * ivcfg.tp * 0.5;
-      const slPct   = ivcfg.sl + Math.random() * ivcfg.sl * 0.3;
-      const tp      = price * (isLong ? 1 + tpPct : 1 - tpPct);
-      const sl      = price * (isLong ? 1 - slPct : 1 + slPct);
-
-      return {
-        s, sym: `${s}/USDT`, price, change24,
-        ls: Math.round(ls), ss: Math.round(ss), conf,
-        dir: isLong ? "LONG" : "SHORT",
-        risk, tp, sl, candles, closes, rsi, stoch, macdData, bb, kdj,
-        vol: (Math.random()*5000+500).toFixed(0),
-        interval, indicator,
-      };
+    // BB
+    const bb=C.map((_,i)=>{
+      if(i<19)return{up:C[i],dn:C[i],mid:C[i]};
+      const sl=C.slice(i-19,i+1),avg=sl.reduce((a,b)=>a+b,0)/20;
+      const std=Math.sqrt(sl.reduce((a,b)=>a+(b-avg)**2,0)/20);
+      return{up:avg+2*std,dn:avg-2*std,mid:avg};
     });
-  }
+
+    const lastRsi=rsi.filter(v=>v!=null).slice(-1)[0]??50;
+    return {
+      e9:ema(C,9),e21:ema(C,21),rsi,kdj:{K:kK,D:kD,J:kJ},
+      sr:{k:srK,d:srD},macd:{dif:mDif,dea:mDea,hist:mHist},bb,
+      lastRsi,lastK:kK.slice(-1)[0]??50,lastD:kD.slice(-1)[0]??50,
+      lastJ:kJ.slice(-1)[0]??50,lastMacd:mDif.slice(-1)[0]??0,
+    };
+  } catch { return null; }
 }
 
-const RISK_CFG = {
-  low:    {lbl:"Güvenli",color:"#0ecb81",bg:"#0ecb8115",icon:"🛡️"},
-  medium: {lbl:"Dikkat", color:"#f0b90b",bg:"#f0b90b15",icon:"⚡"},
-  high:   {lbl:"Riskli", color:"#f6465d",bg:"#f6465d15",icon:"🔥"},
-};
+// ─── Sinyal ──────────────────────────────────────────────
+function calcSignal(candles, indList, pair, interval, exchange) {
+  try {
+    const ind=calcInd(candles); if(!ind) return null;
+    const list=indList?.length?indList:["RSI","MACD","KDJ"];
+    let bull=0,bear=0;
+    if(list.includes("RSI"))  ind.lastRsi<40?bull+=25:ind.lastRsi>60?bear+=25:null;
+    if(list.includes("MACD")) ind.lastMacd>0?bull+=20:bear+=20;
+    if(list.includes("KDJ"))  ind.lastK<30&&ind.lastD<30?bull+=30:ind.lastK>70&&ind.lastD>70?bear+=30:ind.lastK>ind.lastD?bull+=10:bear+=10;
+    if(list.includes("EMA"))  (ind.e9.slice(-1)[0]||0)>(ind.e21.slice(-1)[0]||0)?bull+=15:bear+=15;
+    if(list.includes("BB"))   {const b=ind.bb.slice(-1)[0];const lc=candles.slice(-1)[0].c;lc<b.dn?bull+=20:lc>b.up?bear+=20:null;}
+    const total=bull+bear||1,dir=bull>=bear?"AL":"SAT";
+    const str=Math.min(98,Math.round(Math.max(bull,bear)/total*100));
+    const price=candles.slice(-1)[0].c;
+    return {
+      pair,dir,str,price,ind,indList:list,interval,exchange,
+      change:parseFloat(((price-candles[0].c)/candles[0].c*100).toFixed(2)),
+      tp:rnd(1.5,7).toFixed(1),sl:rnd(0.5,2.5).toFixed(1),
+      rsiVal:Math.round(ind.lastRsi),
+      kVal:ind.lastK.toFixed(1),dVal:ind.lastD.toFixed(1),jVal:ind.lastJ.toFixed(1),
+      ts:Date.now(),
+    };
+  } catch { return null; }
+}
 
-const INTERVALS = ["1m","5m","15m","1h","4h","1d"];
-// INDICATORS removed (unused)
+// ─── MSN Ses ─────────────────────────────────────────────
+function playSnd(name,ctx){
+  const s={Nudge:[[440,.1],[880,.1],[440,.1]],Online:[[523,.15],[659,.15],[784,.2]],Message:[[880,.08],[1046,.08],[880,.08],[1046,.15]],Offline:[[784,.15],[659,.15],[523,.2]],Alarm:[[1000,.1],[1000,.1],[1000,.1]],Buzz:[[200,.05],[200,.05],[200,.05]],Wink:[[600,.1],[900,.15]],Handshake:[[400,.1],[600,.1],[800,.15],[600,.1],[400,.1]]};
+  const n=s[name]||s.Message;let t=ctx.currentTime;
+  n.forEach(([f,d])=>{const o=ctx.createOscillator(),g=ctx.createGain();o.connect(g);g.connect(ctx.destination);o.type="sine";o.frequency.setValueAtTime(f,t);g.gain.setValueAtTime(0.2,t);g.gain.exponentialRampToValueAtTime(0.01,t+d);o.start(t);o.stop(t+d);t+=d;});
+}
 
-/* ══════════════════════════════════════════
-   CANDLESTICK CHART
-══════════════════════════════════════════ */
-function CandleChart({ candles, indicator, height = 220, rsi, stoch, macdData, bb, kdj }) {
-  const svgRef = useRef();
-  const [tooltip, setTooltip] = useState(null);
+// ─── Küçük Bileşenler ────────────────────────────────────
+function Toggle({on,set,col=R.neon}){
+  return <div onClick={()=>set(!on)} style={{width:46,height:25,borderRadius:13,background:on?col+"30":"#3d526830",border:`1.5px solid ${on?col:R.b2}`,cursor:"pointer",position:"relative",transition:"all .3s",flexShrink:0}}><div style={{position:"absolute",top:3,left:on?23:3,width:17,height:17,borderRadius:"50%",background:on?col:R.dim2,transition:"all .3s"}}/></div>;
+}
+function SBadge({dir,str}){
+  const isBull=dir==="AL",strong=str>=77;
+  const c=isBull?(strong?R.green:R.yellow):(strong?R.red:R.yellow);
+  return <span style={{background:c+"20",color:c,border:`1px solid ${c}50`,borderRadius:6,padding:"2px 8px",fontSize:9,fontWeight:800,whiteSpace:"nowrap"}}>{isBull?"▲ AL":"▼ SAT"}</span>;
+}
+function Card({children,st={},glow,onClick}){
+  return <div onClick={onClick} style={{background:R.card,border:`1px solid ${glow?glow+"40":R.b}`,borderRadius:14,position:"relative",overflow:"hidden",cursor:onClick?"pointer":"default",...st}}>{children}</div>;
+}
+function Sec({label,icon}){
+  return <div style={{fontSize:9,color:R.dim2,letterSpacing:2,marginBottom:8,display:"flex",alignItems:"center",gap:6}}>{icon&&<span>{icon}</span>}<span style={{textTransform:"uppercase"}}>{label}</span><div style={{flex:1,height:1,background:R.b}}/></div>;
+}
+function PM({v,set,min=1,max=200,suf=""}){
+  return <div style={{display:"flex",alignItems:"center",background:R.bg,borderRadius:10,overflow:"hidden",border:`1px solid ${R.b2}`}}><button onClick={()=>set(Math.max(min,v-1))} style={{width:44,height:44,background:"none",border:"none",color:R.red,fontSize:22,cursor:"pointer",fontWeight:900}}>−</button><span style={{flex:1,textAlign:"center",fontWeight:900,fontSize:17,color:R.text,fontFamily:"monospace"}}>{v}{suf}</span><button onClick={()=>set(Math.min(max,v+1))} style={{width:44,height:44,background:"none",border:"none",color:R.green,fontSize:22,cursor:"pointer",fontWeight:900}}>+</button></div>;
+}
 
-  const W = 358, H = height;
-  const IH = 80; // indicator panel height
-  const CH = H - IH - 2; // candle area height
+// ─── MUM GRAFİK ──────────────────────────────────────────
+function Chart({pair,interval}){
+  const [data, setData] = useState(null);
 
-  const visible = candles.slice(-60);
-  const cw = W / visible.length;
-  const prices = visible.flatMap(c => [c.h, c.l]);
-  const minP = Math.min(...prices), maxP = Math.max(...prices);
-  const rangeP = maxP - minP || 1;
-  const py = v => CH - ((v - minP) / rangeP) * (CH - 10) - 2;
+  useEffect(() => {
+    if (!pair || !interval) return;
+    setData(null);
+    // Yalnızca gerçek veri çek
+    let alive = true;
+    fetchCandles(pair, interval, 60).then(cd => {
+      if (!alive || !cd) return;
+      const ind = calcInd(cd);
+      if (ind) setData({c:cd,i:ind,live:true});
+    }).catch(() => {});
+    return () => { alive = false; };
+  }, [pair, interval]);
 
-  // BB lines on candle chart
-  const bbVisible = bb ? bb.slice(-60) : [];
-  const bbPath = (arr, key) => arr.map((b,i) => `${i===0?"M":"L"}${(i+.5)*cw},${py(b[key])}`).join(" ");
+  if (!data) return <div style={{height:170,background:"#070d1a",borderRadius:12,display:"flex",alignItems:"center",justifyContent:"center",color:R.dim2,fontSize:11}}>Grafik verisi yükleniyor...</div>;
 
-  // Indicator data (last 60)
-  const n = visible.length;
-  const getInd = arr => (arr || []).slice(-(n+20)).slice(-n);
+  const {c:candles, i:ind, live} = data;
 
-  const rsiV   = getInd(rsi);
-  const stochK = getInd(stoch?.k);
-  const stochD = getInd(stoch?.d);
-  const macdH  = getInd(macdData?.hist);
-  const macdL  = getInd(macdData?.macd);
-  const macdS  = getInd(macdData?.signal);
-  const kdjK   = getInd(kdj?.K);
-  const kdjD   = getInd(kdj?.D);
-  const kdjJ   = getInd(kdj?.J);
+  // ── SVG hesaplama ──
+  const W=336, PH=172, IH=50, TH=PH+IH*3+8;
+  const sl = candles.slice(-42);
+  const cw = (W-8)/sl.length;
 
-  const indY = (v, min, max) => IH - ((v-min)/(max-min||1)) * (IH-6) - 2;
+  const maxH = sl.reduce((a,m)=>a>m.h?a:m.h, -Infinity);
+  const minL = sl.reduce((a,m)=>a<m.l?a:m.l, Infinity);
+  const pR = maxH-minL || 1;
+  const py = v => PH-6 - ((v-minL)/pR)*(PH-12);
 
-  const linePath = (arr, min, max, color) => {
-    if (!arr.length) return null;
-    const d = arr.map((v,i) => `${i===0?"M":"L"}${(i+.5)*cw},${CH+2+indY(v,min,max)}`).join(" ");
-    return <path d={d} fill="none" stroke={color} strokeWidth="1.2" strokeLinejoin="round"/>;
+  const norm = (v,mn,mx,t,h) => { const r=mx-mn||1; return t+h-4-((Math.min(Math.max(v,mn),mx)-mn)/r)*(h-8); };
+
+  const p1=PH+2, p2=PH+IH+4, p3=PH+IH*2+6;
+
+  const t42 = a => (a||[]).slice(-42);
+  const kK=t42(ind.kdj.K),kD=t42(ind.kdj.D),kJ=t42(ind.kdj.J);
+  const srK=t42(ind.sr.k).map(v=>v??50), srD=t42(ind.sr.d).map(v=>v??50);
+  const mDif=t42(ind.macd.dif), mDea=t42(ind.macd.dea), mHist=t42(ind.macd.hist);
+  const e9=t42(ind.e9), e21=t42(ind.e21), bbArr=t42(ind.bb);
+
+  const finArr = a => a.filter(v=>v!=null&&isFinite(v));
+  const kAll=finArr([...kK,...kD,...kJ]);
+  const kMx=Math.min(kAll.length?kAll.reduce((a,b)=>a>b?a:b):100, 150);
+  const kMn=Math.max(kAll.length?kAll.reduce((a,b)=>a<b?a:b):0, -50);
+  const mAll=finArr([...mDif,...mDea,...mHist]);
+  const mMx=(mAll.length?mAll.reduce((a,b)=>a>b?a:b):0.001)||0.001;
+  const mMn=(mAll.length?mAll.reduce((a,b)=>a<b?a:b):0)||0;
+  const mZ=norm(0,mMn,mMx,p3,IH-4);
+
+  const svgPath = (arr,fn) => {
+    let d="",ok=false;
+    arr.forEach((v,i)=>{
+      if(v==null||!isFinite(v)){ok=false;return;}
+      try{d+=`${ok?"L":"M"}${(4+i*cw+cw/2).toFixed(1)},${fn(v).toFixed(1)}`;ok=true;}catch{ok=false;}
+    });
+    return d;
   };
 
-  const histBars = (arr, min, max) => arr.map((v,i) => {
-    const zero = CH+2+indY(0,min,max);
-    const y = CH+2+indY(v,min,max);
-    return <rect key={i} x={(i+.1)*cw} y={Math.min(y,zero)} width={cw*.8} height={Math.abs(y-zero)||1}
-      fill={v>=0?"#0ecb8188":"#f6465d88"}/>;
-  });
-
-  let indMin=0, indMax=100, indContent=null;
-  if (indicator === "RSI") {
-    indContent = (<>
-      {linePath(rsiV,0,100,"#f0b90b")}
-      <line x1="0" y1={CH+2+indY(70,0,100)} x2={W} y2={CH+2+indY(70,0,100)} stroke="#f6465d44" strokeDasharray="3"/>
-      <line x1="0" y1={CH+2+indY(30,0,100)} x2={W} y2={CH+2+indY(30,0,100)} stroke="#0ecb8144" strokeDasharray="3"/>
-      {rsiV.length>0&&<text x={4} y={CH+10} fontSize="9" fill="#f0b90b" fontFamily="JetBrains Mono">STOCHRSI: {rsiV[rsiV.length-1]?.toFixed(2)}</text>}
-    </>);
-  } else if (indicator === "STOCHRSI") {
-    indContent = (<>
-      {linePath(stochK,0,100,"#f0b90b")}
-      {linePath(stochD,0,100,"#a78bfa")}
-      <line x1="0" y1={CH+2+indY(80,0,100)} x2={W} y2={CH+2+indY(80,0,100)} stroke="#f6465d44" strokeDasharray="3"/>
-      <line x1="0" y1={CH+2+indY(20,0,100)} x2={W} y2={CH+2+indY(20,0,100)} stroke="#0ecb8144" strokeDasharray="3"/>
-      {stochK.length>0&&<>
-        <text x={4} y={CH+10} fontSize="9" fill="#f0b90b" fontFamily="JetBrains Mono">K:{stochK[stochK.length-1]?.toFixed(2)}</text>
-        <text x={60} y={CH+10} fontSize="9" fill="#a78bfa" fontFamily="JetBrains Mono">D:{stochD[stochD.length-1]?.toFixed(2)}</text>
-      </>}
-    </>);
-  } else if (indicator === "MACD") {
-    const allV = [...(macdH||[]),...(macdL||[]),...(macdS||[])];
-    indMin = Math.min(...allV); indMax = Math.max(...allV);
-    indContent = (<>
-      {histBars(macdH, indMin, indMax)}
-      {linePath(macdL, indMin, indMax, "#0ecb81")}
-      {linePath(macdS, indMin, indMax, "#f6465d")}
-      {macdL.length>0&&<>
-        <text x={4} y={CH+10} fontSize="9" fill="#0ecb81" fontFamily="JetBrains Mono">MACD:{macdL[macdL.length-1]?.toFixed(2)}</text>
-        <text x={90} y={CH+10} fontSize="9" fill="#f6465d" fontFamily="JetBrains Mono">SIG:{macdS[macdS.length-1]?.toFixed(2)}</text>
-      </>}
-    </>);
-  } else if (indicator === "KDJ") {
-    const allV = [...(kdjK||[]),...(kdjD||[]),...(kdjJ||[])];
-    indMin = Math.min(-5,...allV); indMax = Math.max(105,...allV);
-    indContent = (<>
-      {linePath(kdjK,indMin,indMax,"#f0b90b")}
-      {linePath(kdjD,indMin,indMax,"#f6465d")}
-      {linePath(kdjJ,indMin,indMax,"#a78bfa")}
-      {kdjK.length>0&&<>
-        <text x={4} y={CH+10} fontSize="9" fill="#f0b90b" fontFamily="JetBrains Mono">K:{kdjK[kdjK.length-1]?.toFixed(2)}</text>
-        <text x={60} y={CH+10} fontSize="9" fill="#f6465d" fontFamily="JetBrains Mono">D:{kdjD[kdjD.length-1]?.toFixed(2)}</text>
-        <text x={116} y={CH+10} fontSize="9" fill="#a78bfa" fontFamily="JetBrains Mono">J:{kdjJ[kdjJ.length-1]?.toFixed(2)}</text>
-      </>}
-    </>);
-  } else if (indicator === "BB") {
-    indContent = linePath(rsiV,0,100,"#f0b90b");
-  }
+  const lc = sl[sl.length-1]?.c || 0;
 
   return (
-    <div style={{position:"relative",userSelect:"none"}}>
-      <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} width="100%" style={{display:"block"}}
-        onMouseLeave={()=>setTooltip(null)}
-        onMouseMove={e=>{
-          const rect = svgRef.current?.getBoundingClientRect();
-          if (!rect) return;
-          const mx = (e.clientX - rect.left) * (W / rect.width);
-          const idx = Math.min(Math.floor(mx / cw), visible.length-1);
-          if (idx >= 0) setTooltip({...visible[idx], idx});
-        }}>
+    <div style={{background:"#070d1a",borderRadius:12,overflow:"hidden"}}>
+      {/* Üst bar */}
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"5px 8px",borderBottom:`1px solid ${R.b}`}}>
+        <div style={{display:"flex",gap:2}}>
+          {["15m","1h","4h","1D"].map((t,i)=><span key={i} style={{fontSize:9,color:i===0?R.green:R.dim2,padding:"2px 6px",fontWeight:i===0?700:400,borderBottom:i===0?`2px solid ${R.green}`:"none",cursor:"pointer"}}>{t}</span>)}
+        </div>
+        <span style={{fontSize:8,fontWeight:700,color:live?R.green:R.yellow}}>{live?"● Binance":"● Simüle"}</span>
+      </div>
 
-        {/* Grid */}
-        {[0.2,0.4,0.6,0.8].map(t=>(
-          <line key={t} x1="0" y1={t*CH} x2={W} y2={t*CH} stroke="#1c2340" strokeWidth=".5"/>
-        ))}
+      <svg width={W} height={TH} style={{display:"block"}}>
+        <rect width={W} height={PH} fill="#070d1a"/>
+        {[.2,.4,.6,.8].map(p=><line key={p} x1="4" y1={PH*p} x2={W-4} y2={PH*p} stroke={R.b} strokeWidth="0.4"/>)}
 
-        {/* Price labels */}
-        {[0,0.25,0.5,0.75,1].map(t=>{
-          const v = maxP - t*rangeP;
-          return <text key={t} x={W-2} y={py(v)+3} fontSize="8" fill="#848e9c" textAnchor="end" fontFamily="JetBrains Mono">
-            {v>1?v.toFixed(2):v.toFixed(4)}
-          </text>;
+        {/* BB bantları */}
+        {bbArr.map((b,i)=>{
+          if(!b||i===0)return null; const prev=bbArr[i-1]; if(!prev)return null;
+          const x1=(4+(i-1)*cw+cw/2).toFixed(1),x2=(4+i*cw+cw/2).toFixed(1);
+          return <g key={i}><line x1={x1} y1={py(prev.up).toFixed(1)} x2={x2} y2={py(b.up).toFixed(1)} stroke={R.purple} strokeWidth="0.7" opacity="0.45"/><line x1={x1} y1={py(prev.dn).toFixed(1)} x2={x2} y2={py(b.dn).toFixed(1)} stroke={R.purple} strokeWidth="0.7" opacity="0.45"/></g>;
         })}
 
-        {/* BB bands on candle chart */}
-        {indicator === "BB" && bbVisible.length > 0 && (<>
-          <path d={bbPath(bbVisible,"upper")} fill="none" stroke="#a78bfa" strokeWidth="1" strokeDasharray="3"/>
-          <path d={bbPath(bbVisible,"mid")}   fill="none" stroke="#f0b90b" strokeWidth="1"/>
-          <path d={bbPath(bbVisible,"lower")} fill="none" stroke="#a78bfa" strokeWidth="1" strokeDasharray="3"/>
-        </>)}
+        {/* EMA */}
+        <path d={svgPath(e9,py)} fill="none" stroke="#f97316" strokeWidth="1" opacity="0.8"/>
+        <path d={svgPath(e21,py)} fill="none" stroke="#3b82f6" strokeWidth="1" opacity="0.8"/>
 
-        {/* Candles */}
-        {visible.map((c, i) => {
-          const x = (i + .5) * cw;
-          const isGreen = c.c >= c.o;
-          const clr = isGreen ? "#0ecb81" : "#f6465d";
-          const bodyTop = py(Math.max(c.o, c.c));
-          const bodyH = Math.max(1, Math.abs(py(c.o) - py(c.c)));
-          return (
-            <g key={i} opacity={tooltip?.idx===i?1:.92}>
-              <line x1={x} y1={py(c.h)} x2={x} y2={py(c.l)} stroke={clr} strokeWidth=".8"/>
-              <rect x={(i+.15)*cw} y={bodyTop} width={cw*.7} height={bodyH}
-                fill={isGreen?"#0ecb81":"#f6465d"} rx=".5"/>
-            </g>
+        {/* Mumlar */}
+        {sl.map((m,i)=>{
+          const x=4+i*cw,bull=m.c>=m.o,col=bull?R.green:R.red;
+          const cx=(x+cw/2).toFixed(1),bTop=py(Math.max(m.o,m.c)),bH=Math.max(Math.abs(py(m.o)-py(m.c)),.5),mw=Math.max(cw*.72,1.5);
+          return <g key={i}><line x1={cx} y1={py(m.h).toFixed(1)} x2={cx} y2={py(m.l).toFixed(1)} stroke={col} strokeWidth="0.8"/><rect x={(x+cw/2-mw/2).toFixed(1)} y={bTop.toFixed(1)} width={mw.toFixed(1)} height={bH.toFixed(1)} fill={col}/></g>;
+        })}
+
+        {/* Fiyat etiketi */}
+        <rect x={W-66} y={py(lc)-8} width={60} height={15} fill="#0d1a2e" rx="3"/>
+        <text x={W-8} y={py(lc)+3} textAnchor="end" fill={R.neon} fontSize="9" fontFamily="monospace">{pFmt(lc)}</text>
+
+        {/* KDJ */}
+        <rect x="0" y={p1} width={W} height={IH} fill="#060c18"/>
+        <line x1="0" y1={p1} x2={W} y2={p1} stroke={R.b2} strokeWidth="0.7"/>
+        {[20,50,80].map(v=><line key={v} x1="4" y1={norm(v,kMn,kMx,p1,IH-4)} x2={W-4} y2={norm(v,kMn,kMx,p1,IH-4)} stroke={R.b} strokeWidth="0.3"/>)}
+        <path d={svgPath(kK,v=>norm(v,kMn,kMx,p1,IH-4))} fill="none" stroke="#fbbf24" strokeWidth="1.2"/>
+        <path d={svgPath(kD,v=>norm(v,kMn,kMx,p1,IH-4))} fill="none" stroke="#f472b6" strokeWidth="1.2"/>
+        <path d={svgPath(kJ,v=>norm(v,kMn,kMx,p1,IH-4))} fill="none" stroke="#a78bfa" strokeWidth="1.2"/>
+        <text x="4" y={p1+10} fill="#fbbf24" fontSize="8" fontFamily="monospace">K:{(kK.slice(-1)[0]||0).toFixed(1)}</text>
+        <text x="58" y={p1+10} fill="#f472b6" fontSize="8" fontFamily="monospace">D:{(kD.slice(-1)[0]||0).toFixed(1)}</text>
+        <text x="112" y={p1+10} fill="#a78bfa" fontSize="8" fontFamily="monospace">J:{(kJ.slice(-1)[0]||0).toFixed(1)}</text>
+
+        {/* StochRSI */}
+        <rect x="0" y={p2} width={W} height={IH} fill="#060c18"/>
+        <line x1="0" y1={p2} x2={W} y2={p2} stroke={R.b2} strokeWidth="0.7"/>
+        {[20,50,80].map(v=><line key={v} x1="4" y1={norm(v,0,100,p2,IH-4)} x2={W-4} y2={norm(v,0,100,p2,IH-4)} stroke={R.b} strokeWidth="0.3"/>)}
+        <path d={svgPath(srK,v=>norm(v,0,100,p2,IH-4))} fill="none" stroke="#fbbf24" strokeWidth="1.2"/>
+        <path d={svgPath(srD,v=>norm(v,0,100,p2,IH-4))} fill="none" stroke="#f472b6" strokeWidth="1.2"/>
+        <text x="4" y={p2+10} fill="#fbbf24" fontSize="8" fontFamily="monospace">StochRSI:{(srK.slice(-1)[0]||0).toFixed(1)}</text>
+        <text x="140" y={p2+10} fill="#f472b6" fontSize="8" fontFamily="monospace">D:{(srD.slice(-1)[0]||0).toFixed(1)}</text>
+
+        {/* MACD */}
+        <rect x="0" y={p3} width={W} height={IH} fill="#060c18"/>
+        <line x1="0" y1={p3} x2={W} y2={p3} stroke={R.b2} strokeWidth="0.7"/>
+        <line x1="4" y1={mZ} x2={W-4} y2={mZ} stroke={R.b2} strokeWidth="0.4"/>
+        {mHist.map((v,i)=>{
+          if(!isFinite(v))return null;
+          const x=4+i*cw,y0=mZ,y1=norm(v,mMn,mMx,p3,IH-4),top=Math.min(y0,y1),h=Math.max(Math.abs(y0-y1),.5);
+          return <rect key={i} x={x.toFixed(1)} y={top.toFixed(1)} width={Math.max(cw*.7,1).toFixed(1)} height={h.toFixed(1)} fill={v>=0?R.green:R.red} opacity="0.7"/>;
+        })}
+        <path d={svgPath(mDif.map(v=>isFinite(v)?v:null),v=>norm(v,mMn,mMx,p3,IH-4))} fill="none" stroke="#fbbf24" strokeWidth="1.1"/>
+        <path d={svgPath(mDea.map(v=>isFinite(v)?v:null),v=>norm(v,mMn,mMx,p3,IH-4))} fill="none" stroke="#f472b6" strokeWidth="1.1"/>
+        <text x="4" y={p3+10} fill="#fbbf24" fontSize="8" fontFamily="monospace">DIF:{(mDif.slice(-1)[0]||0).toFixed(4)}</text>
+        <text x="108" y={p3+10} fill="#f472b6" fontSize="8" fontFamily="monospace">DEA:{(mDea.slice(-1)[0]||0).toFixed(4)}</text>
+        <text x="218" y={p3+10} fill={(mHist.slice(-1)[0]||0)>=0?R.green:R.red} fontSize="8" fontFamily="monospace">HIST:{(mHist.slice(-1)[0]||0).toFixed(4)}</text>
+      </svg>
+    </div>
+  );
+}
+
+// ─── Bildirim ────────────────────────────────────────────
+function NotifBar(){
+  const {notifs,settings}=useApp();
+  const [cur,setCur]=useState(null);
+  const lastId=useRef(null),actx=useRef(null);
+  useEffect(()=>{
+    if(!notifs.length)return;
+    const n=notifs[0];if(n.id===lastId.current)return;
+    lastId.current=n.id;setCur(n);
+    if(settings.sound){try{if(!actx.current)actx.current=new(window.AudioContext||window.webkitAudioContext)();playSnd(settings.msnSound||"Message",actx.current);}catch{}}
+    const t=setTimeout(()=>setCur(null),4500);return()=>clearTimeout(t);
+  },[notifs[0]?.id]);
+  if(!cur)return null;
+  const col=cur.type==="BUY"?R.green:cur.type==="SELL"?R.red:R.neon;
+  return(
+    <div style={{position:"absolute",top:68,left:10,right:10,zIndex:300,background:R.card2,border:`1.5px solid ${col}`,borderRadius:13,padding:"10px 12px",display:"flex",alignItems:"center",gap:10,animation:"sdin .4s ease",boxShadow:`0 0 20px ${col}30`}}>
+      <span style={{fontSize:20}}>{cur.type==="BUY"?"🟢":cur.type==="SELL"?"🔴":"📊"}</span>
+      <div style={{flex:1}}><div style={{fontSize:12,fontWeight:800,color:R.text}}>{cur.title}</div><div style={{fontSize:10,color:R.dim2}}>{cur.body}</div></div>
+      <button onClick={()=>setCur(null)} style={{background:"none",border:"none",color:R.dim2,cursor:"pointer",fontSize:18,lineHeight:1}}>×</button>
+    </div>
+  );
+}
+
+// ─── Sinyal Modal ────────────────────────────────────────
+function SModal({sig,onClose}){
+  const {settings,addTrade,addNotif}=useApp();
+  const [tab,setTab]=useState("chart");
+  if(!sig)return null;
+  const isBull=sig.dir==="AL",col=isBull?R.green:R.red;
+  const enter=(auto=false)=>{
+    const tr={id:Date.now(),pair:sig.pair,dir:isBull?"LONG":"SHORT",entry:sig.price,leverage:settings.leverage,size:parseFloat((59582*settings.capital/100/sig.price).toFixed(4)),tp:sig.tp,sl:sig.sl,exchange:settings.exchange,auto,openedAt:Date.now()};
+    addTrade(tr);
+    addNotif({type:isBull?"BUY":"SELL",title:`${auto?"🤖 ":""}${sig.pair} ${tr.dir} Açıldı · %${sig.str}`,body:`Güç: %${sig.str} · ${settings.leverage}x · $${pFmt(sig.price)}`});
+    onClose();
+  };
+  return(
+    <div style={{position:"absolute",inset:0,background:"#000b",zIndex:200,display:"flex",alignItems:"flex-end"}}>
+      <div style={{width:"100%",background:R.card2,borderRadius:"22px 22px 0 0",padding:"14px 12px 34px",maxHeight:"93%",overflowY:"auto"}}>
+        <div style={{width:44,height:4,background:R.b2,borderRadius:2,margin:"0 auto 12px"}}/>
+        {/* Başlık */}
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:10}}>
+          <div style={{display:"flex",alignItems:"center",gap:8}}>
+            <div style={{width:32,height:32,borderRadius:9,background:(PC[sig.pair]||R.neon)+"20",border:`1.5px solid ${PC[sig.pair]||R.neon}50`,display:"flex",alignItems:"center",justifyContent:"center",fontSize:9,fontWeight:900,color:PC[sig.pair]||R.neon}}>{sig.pair.split("/")[0]}</div>
+            <div><div style={{fontSize:16,fontWeight:900,color:R.text}}>{sig.pair}</div><div style={{fontSize:9,color:R.dim2}}>{sig.exchange} · {sig.interval} · {ageFmt(Date.now()-sig.ts)}</div></div>
+          </div>
+          <SBadge dir={sig.dir} str={sig.str}/>
+        </div>
+        {/* Fiyat */}
+        <div style={{padding:"5px 0 10px",borderBottom:`1px solid ${R.b}`,marginBottom:10}}>
+          <span style={{fontSize:21,fontWeight:900,color:col,fontFamily:"monospace"}}>${pFmt(sig.price)}</span>
+          <span style={{fontSize:11,color:sig.change>=0?R.green:R.red,marginLeft:8}}>{sig.change>=0?"+":""}%{sig.change}</span>
+        </div>
+        {/* İnd */}
+        <div style={{display:"flex",gap:4,flexWrap:"wrap",marginBottom:10}}>
+          <span style={{fontSize:9,background:R.neon+"18",color:R.neon,borderRadius:5,padding:"2px 7px",fontWeight:700}}>⏱{sig.interval}</span>
+          {(sig.indList||[]).slice(0,5).map((v,i)=><span key={i} style={{fontSize:9,background:R.purple+"20",color:R.purple,borderRadius:5,padding:"2px 6px",fontWeight:700}}>{v}</span>)}
+        </div>
+        {/* Sekmeler */}
+        <div style={{display:"flex",gap:6,marginBottom:10}}>
+          {[["chart","📈 Grafik"],["analysis","📊 Analiz"]].map(([id,lbl])=><button key={id} onClick={()=>setTab(id)} style={{flex:1,padding:"7px",borderRadius:9,border:`1px solid ${tab===id?R.neon:R.b}`,background:tab===id?R.neon+"20":"transparent",color:tab===id?R.neon:R.dim2,fontSize:10,fontWeight:700,cursor:"pointer"}}>{lbl}</button>)}
+        </div>
+        {/* Grafik */}
+        {tab==="chart"&&<>
+          <Chart pair={sig.pair} interval={sig.interval}/>
+          <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginTop:10}}>
+            {[["Hedef",`+%${sig.tp}`,R.green],["Stop",`-%${sig.sl}`,R.red],["Güç",`%${sig.str}`,col],["K/R",`1:${(+sig.tp/+sig.sl).toFixed(1)}`,R.orange]].map(([l,v,c],i)=><div key={i} style={{background:R.card,borderRadius:10,padding:"8px 12px"}}><div style={{fontSize:9,color:R.dim2,marginBottom:2}}>{l}</div><div style={{fontSize:15,fontWeight:800,color:c,fontFamily:"monospace"}}>{v}</div></div>)}
+          </div>
+        </>}
+        {/* Analiz */}
+        {tab==="analysis"&&<>
+          <div style={{background:R.card,borderRadius:11,padding:12,marginBottom:10}}>
+            <div style={{fontSize:9,color:R.dim2,letterSpacing:2,marginBottom:8}}>KDJ & RSI</div>
+            <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:8,marginBottom:8}}>
+              {[["K",sig.kVal,"#fbbf24"],["D",sig.dVal,"#f472b6"],["J",sig.jVal,"#a78bfa"]].map(([l,v,c])=><div key={l} style={{textAlign:"center"}}><div style={{fontSize:8,color:R.dim2,marginBottom:2}}>{l}</div><div style={{fontSize:18,fontWeight:900,color:c,fontFamily:"monospace"}}>{v}</div></div>)}
+            </div>
+            <div style={{textAlign:"center",fontSize:10,color:R.dim2}}>RSI: <span style={{color:sig.rsiVal<30?R.green:sig.rsiVal>70?R.red:R.yellow,fontWeight:700}}>{sig.rsiVal}</span>{sig.rsiVal<30?" · Aşırı Satım 🟢":sig.rsiVal>70?" · Aşırı Alım 🔴":" · Nötr"}</div>
+          </div>
+          {(sig.indList||[]).slice(0,5).map((v,i)=><div key={i} style={{background:R.card,borderRadius:9,padding:"8px 12px",marginBottom:5,display:"flex",alignItems:"center",gap:8}}><span style={{fontSize:12}}>{isBull?"🟢":"🔴"}</span><span style={{fontSize:10,color:R.text,fontWeight:700}}>{v}:</span><span style={{fontSize:10,color:R.dim2}}>{isBull?"Yükseliş":"Düşüş"} sinyali</span></div>)}
+          <div style={{background:isBull?R.green+"10":R.red+"10",border:`1px solid ${isBull?R.green:R.red}30`,borderRadius:11,padding:12,marginTop:8}}>
+            <div style={{fontSize:9,color:R.dim2,marginBottom:4}}>📌 TAVSİYE</div>
+            <div style={{fontSize:11,color:R.text,lineHeight:1.7}}>{isBull?`✅ LONG · TP+%${sig.tp} · SL-%${sig.sl}`:`🔴 SHORT · TP+%${sig.tp} · SL-%${sig.sl}`}</div>
+          </div>
+        </>}
+        {/* Butonlar */}
+        <div style={{display:"flex",gap:8,marginTop:14}}>
+          <button onClick={onClose} style={{width:72,padding:"12px",borderRadius:12,border:`1px solid ${R.b2}`,background:"transparent",color:R.dim2,fontSize:11,fontWeight:700,cursor:"pointer"}}>Vazgeç</button>
+          <button onClick={()=>enter(false)} style={{flex:1,padding:"12px",borderRadius:12,border:"none",background:`linear-gradient(135deg,${col},${col}bb)`,color:"#000",fontSize:12,fontWeight:900,cursor:"pointer"}}>{isBull?"▲ LONG Gir":"▼ SHORT Gir"}</button>
+          <button onClick={()=>enter(true)} style={{flex:1,padding:"12px",borderRadius:12,border:`1.5px solid ${R.purple}`,background:R.purple+"20",color:R.purple,fontSize:11,fontWeight:900,cursor:"pointer"}}>🤖 Oto Gir</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ════════════════════════════════════════════
+// SAYFALAR
+// ════════════════════════════════════════════
+
+function AnaSayfa(){
+  const {notifs,settings,trades}=useApp();
+  const [mkt,setMkt]=useState({});
+  const [live,setLive]=useState(false);
+  const aktif=Object.entries(settings.ind).filter(([,v])=>v).map(([k])=>k);
+  const acik=trades.filter(t=>!t.closed).length;
+  useEffect(()=>{
+    const load=()=>fetchPrices().then(d=>{if(d){setMkt(d);setLive(true);}});
+    load();const t=setInterval(load,8000);return()=>clearInterval(t);
+  },[]);
+  return(
+    <div style={{padding:"0 12px 88px"}}>
+      <Card st={{padding:14,marginBottom:10}} glow={R.neon}>
+        <div style={{fontSize:9,color:R.dim2,letterSpacing:2,marginBottom:3}}>TOPLAM PORTFÖY</div>
+        <div style={{fontSize:28,fontWeight:900,fontFamily:"monospace",color:R.neon,marginBottom:5}}>$59,582</div>
+        <div style={{fontSize:11,color:R.green,fontWeight:700,marginBottom:10}}>↑ +$3,842 bu ay · +%6.9</div>
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:7}}>
+          {[["Bugünkü","+$1,248",R.green],["Açık Pos.",`${acik}`,R.blue],["Sinyal","10",R.purple]].map(([l,v,c],i)=><div key={i} style={{background:R.bg,borderRadius:9,padding:"7px 9px"}}><div style={{fontSize:8,color:R.dim2,marginBottom:2}}>{l}</div><div style={{fontSize:13,fontWeight:800,color:c}}>{v}</div></div>)}
+        </div>
+      </Card>
+      <Card st={{padding:"9px 12px",marginBottom:10}} glow={R.neon}>
+        <div style={{fontSize:9,color:R.dim2,marginBottom:4,letterSpacing:1.5}}>AKTİF AYARLAR</div>
+        <div style={{display:"flex",gap:4,flexWrap:"wrap",marginBottom:4}}>
+          {[[`⏱ ${settings.interval}`,R.neon],[`⚡ ${settings.leverage}x`,R.orange],[`💰 %${settings.capital}`,R.green],[`📡 ${settings.exchange}`,R.blue]].map(([t,c],i)=><span key={i} style={{fontSize:9,background:c+"18",color:c,borderRadius:5,padding:"2px 6px",fontWeight:700}}>{t}</span>)}
+          {settings.autopilot&&<span style={{fontSize:9,background:R.purple+"20",color:R.purple,borderRadius:5,padding:"2px 6px",fontWeight:700}}>🤖 Oto</span>}
+        </div>
+        <div style={{display:"flex",gap:3,flexWrap:"wrap"}}>{aktif.slice(0,6).map((v,i)=><span key={i} style={{fontSize:8,background:R.purple+"18",color:R.purple,borderRadius:4,padding:"1px 5px"}}>{v}</span>)}{aktif.length>6&&<span style={{fontSize:8,color:R.dim2}}>+{aktif.length-6}</span>}</div>
+      </Card>
+      <Sec label={`Canlı Piyasa${live?" ● Binance":""}`} icon="💹"/>
+      <div style={{display:"flex",flexDirection:"column",gap:6}}>
+        {PAIRS.slice(0,6).map(p=>{
+          const d=mkt[p],price=d?.price||DF[p]||0,change=d?.change||0,col=change>=0?R.green:R.red,pc=PC[p]||R.neon;
+          return(
+            <Card key={p} st={{padding:"9px 11px"}}>
+              <div style={{display:"flex",alignItems:"center",gap:9}}>
+                <div style={{width:34,height:34,borderRadius:9,background:pc+"20",border:`1.5px solid ${pc}50`,display:"flex",alignItems:"center",justifyContent:"center",fontSize:9,fontWeight:900,color:pc,flexShrink:0}}>{p.split("/")[0]}</div>
+                <div style={{flex:1}}><div style={{fontSize:12,fontWeight:700,color:R.text}}>{p}</div><div style={{fontSize:9,color:R.dim2}}>{settings.exchange}{live?" · Canlı":""}</div></div>
+                <div style={{textAlign:"right"}}><div style={{fontSize:13,fontWeight:800,color:R.text,fontFamily:"monospace"}}>${pFmt(price)}</div><div style={{fontSize:10,fontWeight:700,color:col}}>{change>=0?"+":""}%{Math.abs(change).toFixed(2)}</div></div>
+              </div>
+            </Card>
           );
         })}
-
-        {/* Tooltip vertical line */}
-        {tooltip && <line x1={(tooltip.idx+.5)*cw} y1="0" x2={(tooltip.idx+.5)*cw} y2={CH}
-          stroke="#848e9c" strokeWidth=".5" strokeDasharray="3"/>}
-
-        {/* Divider */}
-        <line x1="0" y1={CH+1} x2={W} y2={CH+1} stroke="#1c2340" strokeWidth="1"/>
-
-        {/* Indicator area */}
-        {indContent}
-      </svg>
-
-      {/* Tooltip box */}
-      {tooltip && (
-        <div style={{
-          position:"absolute",top:4,left:4,
-          background:"#161b2eee",border:"1px solid #2b3158",borderRadius:8,
-          padding:"6px 10px",fontSize:9,fontFamily:"JetBrains Mono,monospace",
-          pointerEvents:"none",lineHeight:1.8,
-        }}>
-          <div style={{color:"#848e9c"}}>O: <span style={{color:tooltip.c>=tooltip.o?"#0ecb81":"#f6465d"}}>{tooltip.o>1?tooltip.o.toFixed(4):tooltip.o.toFixed(5)}</span></div>
-          <div style={{color:"#848e9c"}}>H: <span style={{color:"#0ecb81"}}>{tooltip.h>1?tooltip.h.toFixed(4):tooltip.h.toFixed(5)}</span></div>
-          <div style={{color:"#848e9c"}}>L: <span style={{color:"#f6465d"}}>{tooltip.l>1?tooltip.l.toFixed(4):tooltip.l.toFixed(5)}</span></div>
-          <div style={{color:"#848e9c"}}>C: <span style={{color:tooltip.c>=tooltip.o?"#0ecb81":"#f6465d"}}>{tooltip.c>1?tooltip.c.toFixed(4):tooltip.c.toFixed(5)}</span></div>
-        </div>
-      )}
+      </div>
+      {notifs.length>0&&<>
+        <Sec label="Son Sinyaller" icon="🔔"/>
+        {notifs.slice(0,3).map(n=>{const col=n.type==="BUY"?R.green:n.type==="SELL"?R.red:R.neon;return(
+          <Card key={n.id} st={{padding:"8px 11px",marginBottom:5}} glow={col}>
+            <div style={{display:"flex",alignItems:"center",gap:8}}><span style={{fontSize:15}}>{n.type==="BUY"?"🟢":n.type==="SELL"?"🔴":"📊"}</span><div style={{flex:1}}><div style={{fontSize:11,fontWeight:700,color:R.text}}>{n.title}</div><div style={{fontSize:9,color:R.dim2}}>{n.body}</div></div><span style={{fontSize:8,color:R.dim2}}>{ageFmt(Date.now()-n.ts)}</span></div>
+          </Card>
+        );})}
+      </>}
     </div>
   );
 }
 
-/* ══════════════════════════════════════════
-   RING CHART
-══════════════════════════════════════════ */
-function Ring({value,color,size=72,label}){
-  const r=30,circ=2*Math.PI*r;
-  return(
-    <div style={{display:"flex",flexDirection:"column",alignItems:"center",gap:3}}>
-      <svg width={size} height={size} viewBox="0 0 70 70" style={{transform:"rotate(-90deg)"}}>
-        <circle cx="35" cy="35" r={r} fill="none" stroke="#1c2340" strokeWidth="7"/>
-        <circle cx="35" cy="35" r={r} fill="none" stroke={color} strokeWidth="7"
-          strokeLinecap="round" strokeDasharray={`${circ*value/100} ${circ}`}
-          style={{transition:"stroke-dasharray .5s"}}/>
-        <text x="35" y="39" textAnchor="middle" fill={color} fontSize="13" fontWeight="800"
-          fontFamily="Nunito,sans-serif" transform="rotate(90,35,35)">{value}%</text>
-      </svg>
-      {label&&<span style={{fontSize:9,color:"#848e9c",letterSpacing:.5}}>{label}</span>}
-    </div>
-  );
-}
+function Sinyaller(){
+  const {settings,addNotif}=useApp();
+  const [liste,setListe]=useState([]);
+  const [secili,setSecili]=useState(null);
+  const [filtre,setFiltre]=useState("TÜMÜ");
+  const [yukl,setYukl]=useState(true);
+  const [now,setNow]=useState(Date.now());
+  const [wsOk,setWsOk]=useState(false);
+  const [canliFiyat,setCanliFiyat]=useState({});
+  const aktif=Object.entries(settings.ind).filter(([,v])=>v).map(([k])=>k);
+  const indList=aktif.length?aktif:["RSI","MACD","KDJ","EMA"];
 
-/* ══════════════════════════════════════════
-   ATIK ANALİZ LOGO SVG
-══════════════════════════════════════════ */
-function AtikLogo({size=32}){
-  return(
-    <svg width={size} height={size} viewBox="0 0 40 40">
-      <defs>
-        <linearGradient id="lg1" x1="0" y1="1" x2="1" y2="0">
-          <stop offset="0%" stopColor="#0ecb81"/>
-          <stop offset="100%" stopColor="#06b6d4"/>
-        </linearGradient>
-      </defs>
-      {/* Hawk/eagle wings + chart bars — Atik Analiz style */}
-      <path d="M20 6 L8 20 L14 18 L20 30 L26 18 L32 20 Z" fill="url(#lg1)" opacity=".9"/>
-      <path d="M4 22 L20 12 L36 22" fill="none" stroke="url(#lg1)" strokeWidth="2.5" strokeLinecap="round"/>
-      {/* bars */}
-      <rect x="10" y="26" width="4" height="8" rx="1" fill="#0ecb81" opacity=".7"/>
-      <rect x="16" y="22" width="4" height="12" rx="1" fill="#0ecb81" opacity=".85"/>
-      <rect x="22" y="18" width="4" height="16" rx="1" fill="#0ecb81"/>
-      <rect x="28" y="24" width="4" height="10" rx="1" fill="#06b6d4" opacity=".8"/>
-      {/* Arrow up */}
-      <path d="M30 6 L36 6 L36 12" stroke="#0ecb81" strokeWidth="2" fill="none" strokeLinecap="round"/>
-      <path d="M30 12 L36 6" stroke="#0ecb81" strokeWidth="2" fill="none" strokeLinecap="round"/>
-    </svg>
-  );
-}
+  // WebSocket
+  useEffect(()=>{
+    let ws;
+    try{
+      const streams=PAIRS.map(p=>p.replace("/","").toLowerCase()+"@miniTicker").join("/");
+      ws=new WebSocket(`wss://stream.binance.com:9443/stream?streams=${streams}`);
+      ws.onopen=()=>setWsOk(true);
+      ws.onmessage=e=>{try{const d=JSON.parse(e.data)?.data;if(!d)return;const p=d.s.replace("USDT","/USDT");if(PAIRS.includes(p))setCanliFiyat(prev=>({...prev,[p]:{price:+d.c,change:+d.P}}));}catch{}};
+      ws.onerror=()=>setWsOk(false);ws.onclose=()=>setWsOk(false);
+    }catch{setWsOk(false);}
+    return()=>{try{ws?.close();}catch{}};
+  },[]);
 
-/* ══════════════════════════════════════════
-   MAIN APP
-══════════════════════════════════════════ */
-export default function AtikAnaliz() {
-  const [tab, setTab] = useState("home");
-  const [coins, setCoins] = useState([]);
-  const [scanning, setScanning] = useState(false);
-  const [autoTrade, setAutoTrade] = useState(false);
-  const [soundOn, setSoundOn] = useState(true);
-  const [leverage, setLeverage] = useState(10);
-  const [balance, setBalance] = useState(100);
-  const [riskFilter, setRiskFilter] = useState("all");
-  const [selectedCoin, setSelectedCoin] = useState(null);
-  const [chartInterval, setChartInterval] = useState("15m");
-  const [indicator, setIndicator] = useState("STOCHRSI");
-  const [useAdvancedChart, setUseAdvancedChart] = useState(false);
-  const [selectedAdvancedIndicators, setSelectedAdvancedIndicators] = useState(['ichimoku', 'volume']);
-  // Tarama parametreleri (ana ekranda seçilir)
-  const [scanInterval, setScanInterval] = useState("15m");
-  const [scanIndicator, setScanIndicator] = useState("STOCHRSI");
-  const [positions, setPositions] = useState([]);
-  const [alarms, setAlarms] = useState([]);
-  const [pnl, setPnl] = useState(0);
-  const [tgToken, setTgToken] = useState("");
-  const [tgChat, setTgChat] = useState("");
-  const [manualOrder, setManualOrder] = useState({dir:"LONG",size:"",lev:"",tp:"",sl:""});
-  const [alarmForm, setAlarmForm] = useState({sym:"",price:"",type:"above"});
-  const [isAuthenticated, setIsAuthenticated] = useState(false);
-  const scanRef = useRef(null);
-  const posRef  = useRef(positions);
-  posRef.current = positions;
-
-  const snd = useCallback(t => { if (soundOn) SND.play(t); }, [soundOn]);
-  const log = useCallback((msg, type="info") => {
-    console.log(`[${type.toUpperCase()}] ${msg}`);
-    // Optional: Add toast notification here
-  }, []);
-  const tg = useCallback(async msg => {
-    if (!tgToken || !tgChat) return;
-    try { await fetch(`https://api.telegram.org/bot${tgToken}/sendMessage`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({chat_id:tgChat,text:`🦅 <b>ATİK ANALİZ</b>\n${msg}`,parse_mode:"HTML"})}); } catch(e){}
-  }, [tgToken, tgChat]);
-
-  const runScan = useCallback(async () => {
-    try {
-      const fresh = await analyzeCoins(scanInterval, scanIndicator);
-      fresh.sort((a,b) => b.conf - a.conf);
-      setCoins(fresh);
-      snd("tick");
-
-      // Update selected coin data
-      if (selectedCoin) {
-        const updated = fresh.find(c => c.s === selectedCoin.s);
-        if (updated) setSelectedCoin(updated);
-      }
-
-      // Alarm check
-      setAlarms(prev => prev.map(al => {
-        if (al.triggered) return al;
-        const c = fresh.find(x => x.s === al.sym);
-        if (!c) return al;
-        const hit = al.type === "above" ? c.price >= al.price : c.price <= al.price;
-        if (hit) {
-          snd("alarm");
-          log(`🔔 ALARM: ${al.sym} ${al.type==="above"?"↑":"↓"} $${al.price}`, "alarm");
-          tg(`🔔 ALARM TETİKLENDİ!\n${al.sym}/USDT\nHedef: $${al.price}\nGüncel: $${c.price.toFixed(4)}`);
-          return {...al, triggered:true};
-        }
-        return al;
-      }));
-
-      // Auto trade
-      if (autoTrade) {
-        fresh.filter(c => c.conf >= 80).forEach(c => {
-          if (!posRef.current.find(p => p.sym === c.s && p.open)) {
-            const pos = {id:Date.now()+Math.random(),sym:c.s,dir:c.dir,entry:c.price,tp:c.tp,sl:c.sl,lev:leverage,bal:balance,pnl:0,open:true,auto:true,time:new Date().toLocaleTimeString("tr-TR")};
-            setPositions(p => [pos,...p].slice(0,15));
-            snd(c.dir==="LONG"?"buy":"sell");
-            log(`${c.dir==="LONG"?"🟢":"🔴"} OTO ${c.dir}: ${c.s} @ $${c.price.toFixed(4)}`, c.dir==="LONG"?"buy":"sell");
-            tg(`${c.dir==="LONG"?"🟢":"🔴"} <b>OTO ${c.dir}</b>\n${c.s}/USDT @ $${c.price.toFixed(4)}\nTP:$${c.tp.toFixed(4)} SL:$${c.sl.toFixed(4)}\nKaldıraç:${leverage}x`);
-          }
-        });
-      }
-
-      // Update P&L
-      setPositions(prev => {
-        const updated = prev.map(pos => {
-          if (!pos.open) return pos;
-          const c = fresh.find(x => x.s === pos.sym);
-          if (!c) return pos;
-          const diff = pos.dir==="LONG" ? (c.price-pos.entry)/pos.entry : (pos.entry-c.price)/pos.entry;
-          return {...pos, cur:c.price, pnl:+(diff*pos.bal*pos.lev).toFixed(2)};
-        });
-        setPnl(updated.reduce((s,p) => s+(p.pnl||0), 0));
-        return updated;
-      });
-    } catch (error) {
-      console.error('Scan error:', error);
-      log('❌ Tarama hatası: API bağlantısı başarısız', 'error');
+  // Sinyaller üret
+  const uret=async()=>{
+    setYukl(true);
+    const sonuc=[];
+    for(const pair of PAIRS){
+      try{
+        let c=await fetchCandles(pair,settings.interval,80);
+        if(!c) continue; // Gerçek veri yoksa yoksay (simülasyon yapma)
+        const s=calcSignal(c,indList,pair,settings.interval,settings.exchange);
+        if(s)sonuc.push({...s,ts:Date.now()-~~rnd(500,200000)});
+      }catch{}
     }
-  }, [snd, log, tg, autoTrade, leverage, balance, selectedCoin, scanInterval, scanIndicator]);
-
-  useEffect(() => {
-    if (scanning) {
-      runScan();
-      scanRef.current = setInterval(() => runScan(), 5000);
-    } else { clearInterval(scanRef.current); }
-    return () => clearInterval(scanRef.current);
-  }, [scanning, runScan]);
-
-  useEffect(() => {
-    if (scanning) { clearInterval(scanRef.current); scanRef.current = setInterval(runScan, 5000); }
-  }, [runScan, scanning]);
-
-  const filtered = coins.filter(c => riskFilter==="all" || c.risk===riskFilter);
-  const openPos = positions.filter(p => p.open);
-
-  const sentiment = coins.length ? Math.round(coins.reduce((s,c)=>s+c.ls,0)/coins.length) : 50;
-  const sentColor = sentiment>65?"#0ecb81":sentiment<35?"#f6465d":"#f0b90b";
-
-  // Manual order submit
-  const submitManual = (coin) => {
-    if (!coin) return;
-    const price = coin.price;
-    const sz = parseFloat(manualOrder.size) || balance;
-    const lv = parseFloat(manualOrder.lev) || leverage;
-    const tp = parseFloat(manualOrder.tp) || coin.tp;
-    const sl = parseFloat(manualOrder.sl) || coin.sl;
-    const pos = {id:Date.now(),sym:coin.s,dir:manualOrder.dir,entry:price,tp,sl,lev:lv,bal:sz,pnl:0,open:true,auto:false,time:new Date().toLocaleTimeString("tr-TR")};
-    setPositions(p => [pos,...p].slice(0,15));
-    snd(manualOrder.dir==="LONG"?"buy":"sell");
-    log(`${manualOrder.dir==="LONG"?"🟢":"🔴"} MANUEL ${manualOrder.dir}: ${coin.s} @ $${price.toFixed(4)} ${lv}x`, manualOrder.dir==="LONG"?"buy":"sell");
-    tg(`${manualOrder.dir==="LONG"?"🟢":"🔴"} <b>MANUEL ${manualOrder.dir}</b>\n${coin.s}/USDT @ $${price.toFixed(4)}\nTP:$${tp.toFixed?tp.toFixed(4):tp} SL:$${sl.toFixed?sl.toFixed(4):sl}\nKaldıraç:${lv}x`);
+    // Fallback iptal edildi, sadece gerçek sinyaller
+    sonuc.sort((a,b)=>b.ts-a.ts);
+    setListe(sonuc);
+    sonuc.filter(s=>s.str>=85).slice(0,2).forEach(s=>addNotif({type:s.dir==="AL"?"BUY":"SELL",title:`⚡ ${s.pair} ${s.dir} · %${s.str}`,body:`Güç: %${s.str} · ${s.interval} · ${s.exchange}`}));
+    setYukl(false);
   };
 
-  /* ── INPUT STYLE ── */
-  const inp = {background:"#161b2e",border:"1px solid #2b3158",borderRadius:8,padding:"9px 12px",color:"#eaecef",fontSize:12,fontFamily:"Nunito,sans-serif",width:"100%"};
-  const btn = (c,bg,br) => ({padding:"10px 14px",borderRadius:9,border:br?`1px solid ${c}`:"none",background:bg||c,color:bg?c:"#0b0e17",fontFamily:"Nunito,sans-serif",fontWeight:800,fontSize:12,cursor:"pointer",transition:"all .2s"});
+  useEffect(()=>{uret();},[]);
+  useEffect(()=>{const t=setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(t);},[]);
 
-  return (
-    <div style={{minHeight:"100vh",background:"#0b0e17",display:"flex",alignItems:"center",justifyContent:"center",padding:16}}>
-      <G/>
-      {/* Ambient glow */}
-      <div style={{position:"fixed",top:0,left:"50%",transform:"translateX(-50%)",width:400,height:200,background:"radial-gradient(ellipse,#0ecb8108 0%,transparent 70%)",pointerEvents:"none"}}/>
+  // Canlı fiyat güncelle
+  useEffect(()=>{
+    if(!Object.keys(canliFiyat).length)return;
+    setListe(prev=>prev.map(s=>{const cf=canliFiyat[s.pair];return cf?{...s,price:cf.price,change:cf.change}:s;}));
+  },[canliFiyat]);
 
-      {/* ── PHONE FRAME ── */}
-      <div style={{
-        width:390,maxHeight:"92vh",background:"#111520",borderRadius:44,
-        border:"2px solid #1c2340",overflow:"hidden",display:"flex",flexDirection:"column",
-        boxShadow:"0 0 0 1px #0b0e17,0 40px 80px rgba(0,0,0,.9),0 0 60px rgba(14,203,129,.06),0 0 0 8px #0b0e17",
-        position:"relative",fontFamily:"Nunito,sans-serif",
-      }}>
+  const gorunen=(filtre==="TÜMÜ"?liste:liste.filter(s=>s.dir===filtre)).sort((a,b)=>b.ts-a.ts);
 
-        {/* STATUS BAR */}
-        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"10px 24px 4px",background:"#111520",flexShrink:0}}>
-          <span style={{fontSize:13,fontWeight:700}}>9:41</span>
-          <div style={{width:110,height:24,background:"#0b0e17",borderRadius:12}}/>
-          <div style={{display:"flex",gap:4,alignItems:"center"}}>
-            {[3,5,7,9].map((h,i)=>(<div key={i} style={{width:3,height:h,background:i<3?"#eaecef":"#2b3158",borderRadius:1}}/>))}
-            <span style={{fontSize:11,marginLeft:2}}>100%</span>
-          </div>
-        </div>
-
-        {/* APP HEADER */}
-        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"6px 16px 10px",background:"#111520",borderBottom:"1px solid #161b2e",flexShrink:0}}>
-          <div style={{display:"flex",alignItems:"center",gap:8}}>
-            <AtikLogo size={34}/>
-            <div>
-              <div style={{fontSize:16,fontWeight:900,background:"linear-gradient(90deg,#0ecb81,#06b6d4)",WebkitBackgroundClip:"text",WebkitTextFillColor:"transparent",letterSpacing:.5}}>
-                AtikAnaliz
-              </div>
-              <div style={{fontSize:9,color:"#848e9c",letterSpacing:1.5,marginTop:-2}}>HIZLA ANALİZ ET, AKILLA KAZAN</div>
-            </div>
-          </div>
-          <div style={{display:"flex",gap:6,alignItems:"center"}}>
-            {scanning&&<div style={{width:6,height:6,borderRadius:"50%",background:"#0ecb81",animation:"pulse 1s infinite"}}/>}
-            <div style={{background:"#161b2e",border:"1px solid #2b3158",borderRadius:8,padding:"4px 10px",fontSize:12,fontWeight:800,fontFamily:"JetBrains Mono,monospace",color:pnl>=0?"#0ecb81":"#f6465d"}}>
-              {pnl>=0?"+":""}{pnl.toFixed(2)}$
-            </div>
-            <button onClick={()=>setSoundOn(s=>!s)} style={{background:"#161b2e",border:"1px solid #2b3158",borderRadius:7,width:30,height:30,cursor:"pointer",fontSize:13,color:"#848e9c"}}>
-              {soundOn?"🔊":"🔇"}
-            </button>
-          </div>
-        </div>
-
-        {/* SCROLL CONTENT */}
-        <div style={{flex:1,overflowY:"auto",background:"#111520"}}>
-
-          {/* ══ HOME ══ */}
-          {tab==="home" && (
-            <div style={{padding:"14px 14px 8px"}}>
-              <div style={{fontSize:10,color:"#848e9c",letterSpacing:2,marginBottom:10,fontWeight:700}}>SNAPSHOTS</div>
-
-              {/* Top cards */}
-              <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginBottom:12}}>
-                {/* Market */}
-                <div style={{background:"#161b2e",border:"1px solid #1c2340",borderRadius:16,padding:"12px"}}>
-                  <div style={{fontSize:9,color:"#848e9c",letterSpacing:1,marginBottom:6}}>Piyasa Durumu</div>
-                  <GaugeSVG value={sentiment} color={sentColor}/>
-                  <div style={{textAlign:"center",fontSize:13,fontWeight:800,color:sentColor,marginTop:4}}>
-                    {sentiment>65?"Yükseliş":sentiment<35?"Düşüş":"Nötr"}
-                  </div>
-                  <div style={{textAlign:"center",fontSize:9,color:"#848e9c",marginTop:2}}>
-                    {coins.length>0?`BTC: ${coins.find(c=>c.s==="BTC")?.change24?.toFixed(1)||"--"}%`:"Tarama bekleniyor"}
-                  </div>
-                </div>
-
-                {/* Portfolio */}
-                <div style={{background:"#161b2e",border:"1px solid #1c2340",borderRadius:16,padding:"12px"}}>
-                  <div style={{fontSize:9,color:"#848e9c",letterSpacing:1,marginBottom:6}}>Portföy Özeti</div>
-                  <div style={{fontSize:22,fontWeight:900,color:pnl>=0?"#0ecb81":"#f6465d",fontFamily:"JetBrains Mono,monospace"}}>
-                    $ {(balance+pnl).toFixed(2)}
-                  </div>
-                  <div style={{fontSize:11,color:pnl>=0?"#0ecb81":"#f6465d",marginTop:2}}>
-                    {pnl>=0?"▲":"▼"} {Math.abs(pnl/balance*100).toFixed(2)}%
-                  </div>
-                  <div style={{marginTop:8,fontSize:10,color:"#848e9c"}}>Açık: {openPos.length} poz.</div>
-                </div>
-              </div>
-
-              {/* AI Sentiment */}
-              <div style={{background:"#161b2e",border:"1px solid #1c2340",borderRadius:16,padding:"14px",marginBottom:12}}>
-                <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
-                  <div>
-                    <div style={{fontSize:9,color:"#848e9c",letterSpacing:1,marginBottom:4}}>Yapay Zeka Duyarlılığı</div>
-                    <div style={{fontSize:24,fontWeight:900,color:sentColor}}>{sentiment}%</div>
-                    <div style={{fontSize:11,color:"#848e9c",marginTop:2}}>
-                      {sentiment>65?"Yüksek Alım":sentiment<35?"Satış Baskısı":"Denge"}
-                    </div>
-                  </div>
-                  <Ring value={sentiment} color={sentColor} size={76} label={sentiment>65?"Yüksek Al":sentiment<35?"Sat":"Bekle"}/>
-                </div>
-              </div>
-
-              {/* ── TARAMA PARAMETRELERİ ── */}
-              <div style={{background:"linear-gradient(135deg,#161b2e,#1a2035)",border:"1px solid #2b3158",borderRadius:16,padding:"14px",marginBottom:10,boxShadow:"0 4px 20px #0b0e1780"}}>
-                <div style={{display:"flex",alignItems:"center",gap:6,marginBottom:12}}>
-                  <div style={{width:6,height:6,borderRadius:"50%",background:"#0ecb81",boxShadow:"0 0 8px #0ecb81"}}/>
-                  <div style={{fontSize:10,color:"#848e9c",letterSpacing:2,fontWeight:700}}>TARAMA PARAMETRELERİ</div>
-                </div>
-
-                {/* Zaman Dilimi */}
-                <div style={{marginBottom:12}}>
-                  <div style={{fontSize:9,color:"#06b6d4",marginBottom:6,letterSpacing:1.5,fontWeight:700}}>⏱ ZAMAN DİLİMİ</div>
-                  <div style={{display:"flex",gap:5,flexWrap:"wrap"}}>
-                    {["1m","5m","15m","1h","4h","1d"].map(iv=>{
-                      const active = scanInterval===iv;
-                      return(
-                        <button key={iv} onClick={()=>{setScanInterval(iv);if(scanning){setScanning(false);setTimeout(()=>setScanning(true),100);}snd("tick");}} style={{
-                          padding:"6px 13px",borderRadius:8,
-                          border:`1px solid ${active?"#06b6d4":"#2b3158"}`,
-                          background:active?"#06b6d418":"#0b0e17",
-                          color:active?"#06b6d4":"#848e9c",
-                          fontWeight:800,fontSize:11,cursor:"pointer",fontFamily:"JetBrains Mono,monospace",
-                          transition:"all .2s",
-                          boxShadow:active?"0 0 12px #06b6d428":"none",
-                        }}>{iv}</button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {/* İndikatör */}
-                <div style={{marginBottom:4}}>
-                  <div style={{fontSize:9,color:"#a78bfa",marginBottom:6,letterSpacing:1.5,fontWeight:700}}>📊 SİNYAL İNDİKATÖRÜ</div>
-                  <div style={{display:"flex",gap:5,flexWrap:"wrap"}}>
-                    {[
-                      {k:"STOCHRSI",lbl:"StochRSI"},
-                      {k:"RSI",     lbl:"RSI"},
-                      {k:"MACD",    lbl:"MACD"},
-                      {k:"KDJ",     lbl:"KDJ"},
-                      {k:"BB",      lbl:"Bollinger"},
-                    ].map(({k,lbl})=>{
-                      const active = scanIndicator===k;
-                      return(
-                        <button key={k} onClick={()=>{setScanIndicator(k);if(scanning){setScanning(false);setTimeout(()=>setScanning(true),100);}snd("tick");}} style={{
-                          padding:"6px 10px",borderRadius:8,
-                          border:`1px solid ${active?"#a78bfa":"#2b3158"}`,
-                          background:active?"#a78bfa18":"#0b0e17",
-                          color:active?"#a78bfa":"#848e9c",
-                          fontWeight:700,fontSize:10,cursor:"pointer",fontFamily:"JetBrains Mono,monospace",
-                          transition:"all .2s",
-                          boxShadow:active?"0 0 12px #a78bfa28":"none",
-                        }}>{lbl}</button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {/* Active badge */}
-                {scanning && (
-                  <div style={{marginTop:10,display:"flex",gap:6,alignItems:"center",background:"linear-gradient(90deg,#0ecb8110,#06b6d408)",borderRadius:9,padding:"8px 12px",border:"1px solid #0ecb8120"}}>
-                    <div style={{width:7,height:7,borderRadius:"50%",background:"#0ecb81",animation:"pulse 1s infinite",flexShrink:0,boxShadow:"0 0 8px #0ecb81"}}/>
-                    <span style={{fontSize:10,color:"#0ecb81",fontWeight:700}}>
-                      {IV_CFG[scanInterval]?.label} · <span style={{color:"#a78bfa"}}>{scanIndicator}</span> ile aktif tarama
-                    </span>
-                  </div>
-                )}
-              </div>
-
-              {/* Scan & Auto buttons */}
-              <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginBottom:12}}>
-                <button onClick={()=>{setScanning(s=>{const n=!s;log(n?"⚡ Tarama başlatıldı":"🛑 Tarama durduruldu",n?"info":"warn");return n;})}} style={{
-                  padding:"14px",borderRadius:12,border:"none",cursor:"pointer",fontFamily:"Nunito,sans-serif",fontWeight:800,fontSize:12,
-                  background:scanning?"linear-gradient(135deg,#0ecb81,#06b6d4)":"#161b2e",
-                  border:`1px solid ${scanning?"transparent":"#2b3158"}`,
-                  color:scanning?"#0b0e17":"#0ecb81",transition:"all .25s",
-                  boxShadow:scanning?"0 4px 20px #0ecb8140":"none",
-                }}>{scanning?"🛑 DURDUR":"⚡ TARAMA"}</button>
-
-                <button onClick={()=>{setAutoTrade(s=>{const n=!s;snd(n?"buy":"tick");log(n?"🚀 Oto-işlem AKTİF":"🛑 Oto durduruldu",n?"buy":"warn");if(n)tg("🚀 Otomatik işlem aktif!");return n;})}} style={{
-                  padding:"14px",borderRadius:12,border:"none",cursor:"pointer",fontFamily:"Nunito,sans-serif",fontWeight:800,fontSize:12,
-                  background:autoTrade?"linear-gradient(135deg,#f6465d,#ff7060)":"#161b2e",
-                  border:`1px solid ${autoTrade?"transparent":"#2b3158"}`,
-                  color:autoTrade?"#fff":"#f6465d",transition:"all .25s",
-                  boxShadow:autoTrade?"0 4px 20px #f6465d40":"none",
-                }}>{autoTrade?"🛑 OTO-DUR":"🚀 OTO-İŞLEM"}</button>
-              </div>
-
-              {/* ATİK SİNYALLER */}
-              <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:8}}>
-                <div style={{fontSize:10,color:"#848e9c",letterSpacing:2,fontWeight:700}}>ATİK SİNYALLER</div>
-                <div style={{display:"flex",gap:4,alignItems:"center"}}>
-                  <span style={{fontSize:9,background:"#0b0e17",color:"#a78bfa",border:"1px solid #a78bfa30",borderRadius:5,padding:"2px 8px",fontFamily:"JetBrains Mono,monospace",fontWeight:700}}>{scanIndicator}</span>
-                  <span style={{fontSize:9,background:"#0b0e17",color:"#06b6d4",border:"1px solid #06b6d430",borderRadius:5,padding:"2px 8px",fontFamily:"JetBrains Mono,monospace",fontWeight:700}}>{scanInterval}</span>
-                  {coins.length>0&&<span style={{fontSize:9,background:"#0ecb8110",color:"#0ecb81",border:"1px solid #0ecb8130",borderRadius:5,padding:"2px 8px",fontWeight:700}}>{coins.slice(0,5).length} sinyal</span>}
-                </div>
-              </div>
-              {coins.length===0&&<div style={{textAlign:"center",padding:"30px 0",color:"#2b3158",fontSize:12}}>⚡ Taramayı başlatın</div>}
-              {coins.slice(0,5).map((c,i)=>(
-                <SignalRow key={c.s} coin={c} delay={i*50}
-                  onPress={()=>{setSelectedCoin(c);setTab("chart");}}
-                  snd={snd}/>
-              ))}
-            </div>
-          )}
-
-          {/* ══ CHART / ANALİZ ══ */}
-          {tab==="chart" && (
-            <div style={{padding:"10px 12px 8px"}}>
-              {!selectedCoin ? (
-                <div style={{textAlign:"center",padding:"60px 0",color:"#848e9c"}}>
-                  <div style={{fontSize:36,marginBottom:8}}>📊</div>
-                  <div>Sinyaller'den bir coin seçin</div>
-                </div>
-              ) : (
-                <>
-                  {/* Coin header */}
-                  <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:8}}>
-                    <div>
-                      <div style={{fontSize:18,fontWeight:900}}>{selectedCoin.sym}</div>
-                      <div style={{fontSize:22,fontWeight:900,color:selectedCoin.change24>=0?"#0ecb81":"#f6465d",fontFamily:"JetBrains Mono,monospace"}}>
-                        {selectedCoin.price>1?selectedCoin.price.toFixed(4):selectedCoin.price.toFixed(5)}
-                      </div>
-                      <div style={{fontSize:11,color:selectedCoin.change24>=0?"#0ecb81":"#f6465d"}}>
-                        {selectedCoin.change24>=0?"▲":"▼"}{Math.abs(selectedCoin.change24).toFixed(2)}%
-                      </div>
-                    </div>
-                    <div style={{textAlign:"right"}}>
-                      <div style={{
-                        background:selectedCoin.dir==="LONG"?"#0ecb8115":"#f6465d15",
-                        color:selectedCoin.dir==="LONG"?"#0ecb81":"#f6465d",
-                        border:`1px solid ${selectedCoin.dir==="LONG"?"#0ecb8133":"#f6465d33"}`,
-                        borderRadius:8,padding:"4px 12px",fontSize:13,fontWeight:900,marginBottom:4,
-                      }}>{selectedCoin.dir}</div>
-                      <div style={{fontSize:20,fontWeight:900,color:RISK_CFG[selectedCoin.risk].color}}>{selectedCoin.conf}%</div>
-                      <div style={{fontSize:9,color:RISK_CFG[selectedCoin.risk].color,letterSpacing:1}}>{RISK_CFG[selectedCoin.risk].icon} {RISK_CFG[selectedCoin.risk].lbl.toUpperCase()}</div>
-                    </div>
-                  </div>
-
-                  {/* Interval selector */}
-                  <div style={{display:"flex",gap:4,marginBottom:8,overflowX:"auto"}}>
-                    {INTERVALS.map(iv=>(
-                      <button key={iv} onClick={()=>{setChartInterval(iv);snd("tick");}} style={{
-                        flexShrink:0,padding:"4px 10px",borderRadius:6,border:"none",cursor:"pointer",
-                        fontFamily:"Nunito,sans-serif",fontWeight:700,fontSize:11,
-                        background:chartInterval===iv?"#0ecb81":"#161b2e",
-                        color:chartInterval===iv?"#0b0e17":"#848e9c",
-                      }}>{iv}</button>
-                    ))}
-                  </div>
-
-                  {/* Chart Type Toggle */}
-                  <div style={{display:"flex",gap:4,marginBottom:8,overflowX:"auto"}}>
-                    <button 
-                      onClick={()=>{setUseAdvancedChart(!useAdvancedChart);snd("tick");}} 
-                      style={{
-                        flexShrink:0,padding:"4px 10px",borderRadius:6,cursor:"pointer",
-                        border:`1px solid ${useAdvancedChart?"#a78bfa":"#2b3158"}`,
-                        background:useAdvancedChart?"#a78bfa15":"transparent",
-                        color:useAdvancedChart?"#a78bfa":"#848e9c",
-                        fontFamily:"Nunito,sans-serif",fontWeight:700,fontSize:10,
-                      }}
-                    >
-                      {useAdvancedChart?"🎯 Gelişmiş":"📊 Standart"}
-                    </button>
-                  </div>
-
-                  {/* Indicator selector — Binance style */}
-                  {!useAdvancedChart && (
-                    <div style={{display:"flex",gap:4,marginBottom:8,overflowX:"auto"}}>
-                      {["STOCHRSI","RSI","MACD","KDJ","BB"].map(ind=>(
-                        <button key={ind} onClick={()=>{setIndicator(ind);snd("tick");}} style={{
-                          flexShrink:0,padding:"4px 10px",borderRadius:6,cursor:"pointer",
-                          border:`1px solid ${indicator===ind?"#0ecb8166":"#2b3158"}`,
-                          fontFamily:"JetBrains Mono,monospace",fontWeight:700,fontSize:10,
-                          background:indicator===ind?"#0ecb8115":"transparent",
-                          color:indicator===ind?"#0ecb81":"#848e9c",
-                        }}>{ind}</button>
-                      ))}
-                    </div>
-                  )}
-
-                  {/* Advanced Indicators Selector */}
-                  {useAdvancedChart && (
-                    <div style={{display:"flex",gap:4,marginBottom:8,overflowX:"auto"}}>
-                      {[
-                        {key:'ichimoku',label:'Ichimoku',color:'#0ecb81'},
-                        {key:'elliott',label:'Elliott',color:'#a78bfa'},
-                        {key:'fibonacci',label:'Fibonacci',color:'#f0b90b'},
-                        {key:'volume',label:'Volume',color:'#06b6d4'},
-                        {key:'structure',label:'Structure',color:'#f6465d'}
-                      ].map(ind=>(
-                        <button 
-                          key={ind.key} 
-                          onClick={()=>{setSelectedAdvancedIndicators(prev => 
-                            prev.includes(ind.key) 
-                              ? prev.filter(k=>k!==ind.key)
-                              : [...prev,ind.key]
-                          );snd("tick");}} 
-                          style={{
-                            flexShrink:0,padding:"4px 8px",borderRadius:6,cursor:"pointer",
-                            border:`1px solid ${selectedAdvancedIndicators.includes(ind.key)?ind.color:"#2b3158"}`,
-                            background:selectedAdvancedIndicators.includes(ind.key)?`${ind.color}15`:"transparent",
-                            color:selectedAdvancedIndicators.includes(ind.key)?ind.color:"#848e9c",
-                            fontFamily:"JetBrains Mono,monospace",fontWeight:700,fontSize:9,
-                          }}
-                        >
-                          {ind.label}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-
-                  {/* RISK MANAGER */}
-                  <RiskManager
-                    isAuthenticated={isAuthenticated}
-                    balance={balance}
-                    leverage={leverage}
-                    onRiskUpdate={(score) => {
-                      console.log('Risk score updated:', score);
-                    }}
-                    onAlert={(alert) => {
-                      log(alert.message, 'warning');
-                    }}
-                  />
-
-                  {/* REAL TRADING PANEL */}
-                  <RealTradingPanel
-                    coin={selectedCoin}
-                    isAuthenticated={isAuthenticated}
-                    leverage={leverage}
-                    balance={balance}
-                    onPositionOpened={(pos) => {
-                      setPositions(p => [pos,...p].slice(0,15));
-                      snd(pos.dir==="LONG"?"buy":"sell");
-                      log(`🎯 GERÇEK ${pos.dir}: ${pos.symbol} @ ${pos.price || 'MARKET'}`, pos.dir==="LONG"?"buy":"sell");
-                    }}
-                    onPositionClosed={(pos) => {
-                      setPositions(p => p.map(x => x.id===pos.id?{...x,open:false}:x));
-                      log(`🔒 GERÇEK Kapatıldı: ${pos.symbol}`, "sell");
-                    }}
-                    onNotification={(msg, type) => {
-                      log(msg, type);
-                    }}
-                  />
-
-                  {/* ML SIGNAL PANEL */}
-                  <MLSignalPanel
-                    coins={coins}
-                    selectedCoin={selectedCoin}
-                    isAuthenticated={isAuthenticated}
-                    onSignalUpdate={(signal) => {
-                      console.log('ML optimized signal:', signal);
-                    }}
-                  />
-
-                  {/* CANDLESTICK/ADVANCED CHART */}
-                  <div style={{background:"#0b0e17",borderRadius:12,overflow:"hidden",marginBottom:8,border:"1px solid #1c2340"}}>
-                    {useAdvancedChart ? (
-                      <AdvancedChart
-                        candles={selectedCoin.candles}
-                        height={300}
-                        selectedIndicators={selectedAdvancedIndicators}
-                        onSignalUpdate={(signal) => {
-                          console.log('Advanced signal:', signal);
-                        }}
-                      />
-                    ) : (
-                      <CandleChart
-                        candles={selectedCoin.candles}
-                        indicator={indicator}
-                        height={300}
-                        rsi={selectedCoin.rsi}
-                        stoch={selectedCoin.stoch}
-                        macdData={selectedCoin.macdData}
-                        bb={selectedCoin.bb}
-                        kdj={selectedCoin.kdj}
-                      />
-                    )}
-                  </div>
-
-                  {/* Indicators row — Binance style */}
-                  <div style={{display:"flex",gap:6,fontSize:10,marginBottom:10,fontFamily:"JetBrains Mono,monospace",flexWrap:"wrap"}}>
-                    <span style={{color:"#f0b90b"}}>STOCHRSI: {selectedCoin.stoch?.k?.slice(-1)[0]?.toFixed(2)||"--"}</span>
-                    <span style={{color:"#a78bfa"}}>MASTOCHRSI: {selectedCoin.stoch?.d?.slice(-1)[0]?.toFixed(2)||"--"}</span>
-                  </div>
-                  <div style={{display:"flex",gap:6,fontSize:10,marginBottom:12,fontFamily:"JetBrains Mono,monospace",flexWrap:"wrap"}}>
-                    <span style={{color:"#f0b90b"}}>K: {selectedCoin.kdj?.K?.slice(-1)[0]?.toFixed(2)||"--"}</span>
-                    <span style={{color:"#f6465d"}}>D: {selectedCoin.kdj?.D?.slice(-1)[0]?.toFixed(2)||"--"}</span>
-                    <span style={{color:"#a78bfa"}}>J: {selectedCoin.kdj?.J?.slice(-1)[0]?.toFixed(2)||"--"}</span>
-                  </div>
-
-                  {/* TP / SL */}
-                  <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginBottom:12}}>
-                    <div style={{background:"#0ecb8110",border:"1px solid #0ecb8133",borderRadius:10,padding:"10px"}}>
-                      <div style={{fontSize:9,color:"#848e9c",marginBottom:2}}>HEDEF (TP)</div>
-                      <div style={{fontSize:14,fontWeight:800,color:"#0ecb81",fontFamily:"JetBrains Mono,monospace"}}>${selectedCoin.tp>1?selectedCoin.tp.toFixed(4):selectedCoin.tp.toFixed(5)}</div>
-                    </div>
-                    <div style={{background:"#f6465d10",border:"1px solid #f6465d33",borderRadius:10,padding:"10px"}}>
-                      <div style={{fontSize:9,color:"#848e9c",marginBottom:2}}>ZARAR (SL)</div>
-                      <div style={{fontSize:14,fontWeight:800,color:"#f6465d",fontFamily:"JetBrains Mono,monospace"}}>${selectedCoin.sl>1?selectedCoin.sl.toFixed(4):selectedCoin.sl.toFixed(5)}</div>
-                    </div>
-                  </div>
-
-                  {/* ── MANUEL İŞLEM ── */}
-                  <div style={{background:"#161b2e",border:"1px solid #2b3158",borderRadius:14,padding:"14px",marginBottom:8}}>
-                    <div style={{fontSize:10,color:"#848e9c",letterSpacing:2,marginBottom:10,fontWeight:700}}>MANUEL İŞLEM</div>
-
-                    {/* LONG / SHORT toggle */}
-                    <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:6,marginBottom:10}}>
-                      {["LONG","SHORT"].map(d=>(
-                        <button key={d} onClick={()=>setManualOrder(m=>({...m,dir:d}))} style={{
-                          padding:"10px",borderRadius:9,border:`1px solid ${manualOrder.dir===d?(d==="LONG"?"#0ecb81":"#f6465d"):"#2b3158"}`,
-                          background:manualOrder.dir===d?(d==="LONG"?"#0ecb8118":"#f6465d18"):"transparent",
-                          color:manualOrder.dir===d?(d==="LONG"?"#0ecb81":"#f6465d"):"#848e9c",
-                          fontFamily:"Nunito,sans-serif",fontWeight:800,fontSize:13,cursor:"pointer",
-                        }}>{d==="LONG"?"🟢 LONG":"🔴 SHORT"}</button>
-                      ))}
-                    </div>
-
-                    <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:6,marginBottom:8}}>
-                      <div>
-                        <div style={{fontSize:9,color:"#848e9c",marginBottom:4}}>TUTAR (USDT)</div>
-                        <input placeholder={balance} value={manualOrder.size} onChange={e=>setManualOrder(m=>({...m,size:e.target.value}))} style={inp} type="number"/>
-                      </div>
-                      <div>
-                        <div style={{fontSize:9,color:"#848e9c",marginBottom:4}}>KALDIRAÇ (x)</div>
-                        <input placeholder={leverage} value={manualOrder.lev} onChange={e=>setManualOrder(m=>({...m,lev:e.target.value}))} style={inp} type="number"/>
-                      </div>
-                    </div>
-                    <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:6,marginBottom:10}}>
-                      <div>
-                        <div style={{fontSize:9,color:"#848e9c",marginBottom:4}}>TP FİYATI</div>
-                        <input placeholder={selectedCoin.tp>1?selectedCoin.tp.toFixed(4):selectedCoin.tp.toFixed(5)} value={manualOrder.tp} onChange={e=>setManualOrder(m=>({...m,tp:e.target.value}))} style={inp} type="number" step="any"/>
-                      </div>
-                      <div>
-                        <div style={{fontSize:9,color:"#848e9c",marginBottom:4}}>SL FİYATI</div>
-                        <input placeholder={selectedCoin.sl>1?selectedCoin.sl.toFixed(4):selectedCoin.sl.toFixed(5)} value={manualOrder.sl} onChange={e=>setManualOrder(m=>({...m,sl:e.target.value}))} style={inp} type="number" step="any"/>
-                      </div>
-                    </div>
-
-                    <div style={{background:"#0b0e17",borderRadius:10,padding:"8px 12px",marginBottom:10,fontSize:10,fontFamily:"JetBrains Mono,monospace"}}>
-                      <div style={{display:"flex",justifyContent:"space-between",marginBottom:3}}>
-                        <span style={{color:"#848e9c"}}>Giriş Fiyatı:</span>
-                        <span style={{color:"#eaecef"}}>${selectedCoin.price>1?selectedCoin.price.toFixed(4):selectedCoin.price.toFixed(5)}</span>
-                      </div>
-                      <div style={{display:"flex",justifyContent:"space-between",marginBottom:3}}>
-                        <span style={{color:"#848e9c"}}>Pozisyon Boyutu:</span>
-                        <span style={{color:"#eaecef"}}>${((parseFloat(manualOrder.size)||balance)*(parseFloat(manualOrder.lev)||leverage)).toFixed(2)}</span>
-                      </div>
-                      <div style={{display:"flex",justifyContent:"space-between"}}>
-                        <span style={{color:"#848e9c"}}>Tahmini Kâr:</span>
-                        <span style={{color:"#0ecb81"}}>+{(Math.abs((parseFloat(manualOrder.tp)||selectedCoin.tp)-selectedCoin.price)/selectedCoin.price*100*(parseFloat(manualOrder.lev)||leverage)).toFixed(2)}%</span>
-                      </div>
-                    </div>
-
-                    <button onClick={()=>submitManual(selectedCoin)} style={{
-                      width:"100%",padding:"13px",borderRadius:11,border:"none",cursor:"pointer",
-                      background:`linear-gradient(135deg,${manualOrder.dir==="LONG"?"#0ecb81,#06b6d4":"#f6465d,#ff7060"})`,
-                      color:"#0b0e17",fontFamily:"Nunito,sans-serif",fontWeight:900,fontSize:14,
-                      boxShadow:`0 4px 20px ${manualOrder.dir==="LONG"?"#0ecb8140":"#f6465d40"}`,
-                    }}>
-                      {manualOrder.dir==="LONG"?"🟢 LONG GİR":"🔴 SHORT GİR"}
-                    </button>
-                  </div>
-                </>
-              )}
-            </div>
-          )}
-
-          {/* ══ SİNYALLER ══ */}
-          {tab==="signals" && (
-            <div style={{padding:"14px 12px 8px"}}>
-
-              {/* Active scan info banner */}
-              {coins.length > 0 && (
-                <div style={{
-                  background:"linear-gradient(135deg,#161b2e,#1c2340)",
-                  border:"1px solid #2b3158",borderRadius:12,
-                  padding:"10px 14px",marginBottom:10,
-                  display:"flex",justifyContent:"space-between",alignItems:"center",
-                }}>
-                  <div>
-                    <div style={{fontSize:9,color:"#848e9c",letterSpacing:1.5,marginBottom:3}}>AKTİF TARAMA PARAMETRELERİ</div>
-                    <div style={{display:"flex",gap:6,alignItems:"center"}}>
-                      <span style={{background:"#0b0e17",color:"#06b6d4",border:"1px solid #06b6d430",borderRadius:6,padding:"3px 9px",fontSize:11,fontWeight:800,fontFamily:"JetBrains Mono,monospace"}}>⏱ {scanInterval}</span>
-                      <span style={{background:"#0b0e17",color:"#a78bfa",border:"1px solid #a78bfa30",borderRadius:6,padding:"3px 9px",fontSize:11,fontWeight:800,fontFamily:"JetBrains Mono,monospace"}}>📊 {scanIndicator}</span>
-                    </div>
-                  </div>
-                  <div style={{textAlign:"right"}}>
-                    <div style={{fontSize:20,fontWeight:900,color:"#0ecb81",fontFamily:"JetBrains Mono,monospace"}}>{filtered.length}</div>
-                    <div style={{fontSize:9,color:"#848e9c"}}>sinyal</div>
-                  </div>
-                </div>
-              )}
-
-              {/* Risk filter */}
-              <div style={{display:"flex",gap:5,marginBottom:10,overflowX:"auto",paddingBottom:2}}>
-                {[
-                  {k:"all",   lbl:"🌐 TÜMÜ",  clr:"#0ecb81"},
-                  {k:"low",   lbl:"🛡️ GÜVENLİ",clr:"#0ecb81"},
-                  {k:"medium",lbl:"⚡ DİKKAT", clr:"#f0b90b"},
-                  {k:"high",  lbl:"🔥 RİSKLİ", clr:"#f6465d"},
-                ].map(({k,lbl,clr})=>(
-                  <button key={k} onClick={()=>setRiskFilter(k)} style={{
-                    flexShrink:0,padding:"6px 12px",borderRadius:16,
-                    border:`1px solid ${riskFilter===k?clr+"66":"#2b3158"}`,
-                    background:riskFilter===k?clr+"18":"transparent",
-                    color:riskFilter===k?clr:"#848e9c",
-                    fontFamily:"Nunito,sans-serif",fontWeight:700,fontSize:11,cursor:"pointer",
-                    transition:"all .2s",
-                  }}>{lbl}</button>
-                ))}
-              </div>
-
-              {filtered.length===0&&<div style={{textAlign:"center",padding:"50px 0",color:"#2b3158",fontSize:12}}>Taramayı başlatın ⚡</div>}
-              {filtered.map((c,i)=>(
-                <FullCoinRow key={c.s} coin={c} delay={i*35}
-                  onPress={()=>{setSelectedCoin(c);setTab("chart");}}
-                  onAlarm={(sym,price,type)=>{
-                    setAlarms(p=>[{id:Date.now(),sym,price,type,triggered:false,t:new Date().toLocaleTimeString("tr-TR")},...p]);
-                    snd("notify"); log(`🔔 Alarm: ${sym} ${type==="above"?"↑":"↓"} $${price.toFixed(4)}`,"alarm");
-                  }}
-                  snd={snd}/>
-              ))}
-            </div>
-          )}
-
-          {/* ══ PORTFÖY ══ */}
-          {tab==="portfolio" && (
-            <div style={{padding:"14px 12px 8px"}}>
-              {/* P&L Summary */}
-              <div style={{background:"linear-gradient(135deg,#161b2e,#1c2340)",border:"1px solid #2b3158",borderRadius:16,padding:"16px",marginBottom:12}}>
-                <div style={{fontSize:9,color:"#848e9c",letterSpacing:2,marginBottom:6}}>TOPLAM PERFORMANS</div>
-                <div style={{fontSize:28,fontWeight:900,color:pnl>=0?"#0ecb81":"#f6465d",fontFamily:"JetBrains Mono,monospace"}}>
-                  {pnl>=0?"+":""}{pnl.toFixed(2)} $
-                </div>
-                <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:6,marginTop:10}}>
-                  {[["Açık",openPos.length,"#06b6d4"],["Toplam",positions.length,"#a78bfa"],["Kârlı",positions.filter(p=>p.pnl>0).length,"#0ecb81"]].map(([l,v,c])=>(
-                    <div key={l} style={{background:"#0b0e17",borderRadius:9,padding:"8px",textAlign:"center"}}>
-                      <div style={{fontSize:9,color:"#848e9c",marginBottom:2}}>{l}</div>
-                      <div style={{fontSize:18,fontWeight:900,color:c}}>{v}</div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              <div style={{fontSize:10,color:"#848e9c",letterSpacing:2,marginBottom:8,fontWeight:700}}>POZİSYONLAR</div>
-              {openPos.length===0&&<div style={{textAlign:"center",padding:"30px 0",color:"#2b3158",fontSize:12}}>Açık pozisyon yok</div>}
-              {openPos.map(pos=>(
-                <PositionCard key={pos.id} pos={pos} onClose={()=>{
-                  setPositions(p=>p.map(x=>x.id===pos.id?{...x,open:false}:x));
-                  log(`🔒 Kapatıldı: ${pos.sym} ${pos.pnl>=0?"+":""}${pos.pnl}$`,pos.pnl>=0?"buy":"sell");
-                }}/>
-              ))}
-
-              <div style={{fontSize:10,color:"#848e9c",letterSpacing:2,margin:"12px 0 8px",fontWeight:700}}>ALARMLAR</div>
-              {alarms.map(al=>(
-                <AlarmRow key={al.id} alarm={al} onDelete={()=>setAlarms(p=>p.filter(x=>x.id!==al.id))}/>
-              ))}
-              {/* Alarm form */}
-              <div style={{background:"#161b2e",border:"1px solid #2b3158",borderRadius:12,padding:"12px",marginTop:8}}>
-                <div style={{fontSize:10,color:"#848e9c",letterSpacing:2,marginBottom:8,fontWeight:700}}>YENİ ALARM</div>
-                <div style={{display:"flex",flexDirection:"column",gap:6}}>
-                  <input placeholder="KOİN (örn: BTC)" value={alarmForm.sym} onChange={e=>setAlarmForm(f=>({...f,sym:e.target.value.toUpperCase()}))} style={inp}/>
-                  <input placeholder="Hedef Fiyat" type="number" value={alarmForm.price} onChange={e=>setAlarmForm(f=>({...f,price:e.target.value}))} style={inp}/>
-                  <select value={alarmForm.type} onChange={e=>setAlarmForm(f=>({...f,type:e.target.value}))} style={inp}>
-                    <option value="above">↑ Fiyat üzerine çıkınca</option>
-                    <option value="below">↓ Fiyat altına inince</option>
-                  </select>
-                  <button onClick={()=>{
-                    if(!alarmForm.sym||!alarmForm.price) return;
-                    setAlarms(p=>[{id:Date.now(),sym:alarmForm.sym.replace("USDT",""),price:+alarmForm.price,type:alarmForm.type,triggered:false,t:new Date().toLocaleTimeString("tr-TR")},...p]);
-                    snd("notify"); log(`🔔 Alarm: ${alarmForm.sym} ${alarmForm.type==="above"?"↑":"↓"} $${alarmForm.price}`,"alarm");
-                    setAlarmForm(f=>({...f,price:""}));
-                  }} style={{...btn("#0ecb81"),width:"100%",padding:"11px"}}>🔔 ALARM EKLE</button>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* ══ AYARLAR ══ */}
-          {tab==="settings" && (
-            <div style={{padding:"14px 12px 8px"}}>
-              {/* Trading Authentication */}
-              <AuthSettings onAuthChange={setIsAuthenticated} />
-
-              {/* Notification System */}
-              <NotificationSystem
-                isAuthenticated={isAuthenticated}
-                telegramEnabled={!!tgToken && !!tgChat}
-                emailEnabled={false}
-                onNotification={(notification) => {
-                  log(`🔔 ${notification.title}: ${notification.message}`, 'info');
-                }}
-              />
-
-              {/* Mobile Optimization */}
-              <MobileOptimization
-                onThemeChange={(theme) => {
-                  console.log('Theme changed to:', theme);
-                }}
-                onGestureAction={(gesture) => {
-                  console.log('Gesture:', gesture);
-                }}
-                isMobile={window.innerWidth < 768}
-              />
-
-              <div style={{background:"#161b2e",border:"1px solid #2b3158",borderRadius:14,padding:"14px",marginBottom:10}}>
-                <div style={{fontSize:10,color:"#848e9c",letterSpacing:2,marginBottom:10,fontWeight:700}}>İŞLEM AYARLARI</div>
-                <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}}>
-                  <div><div style={{fontSize:9,color:"#848e9c",marginBottom:4}}>KALDIRAÇ</div><input type="number" value={leverage} onChange={e=>setLeverage(+e.target.value)} min="1" max="100" style={inp}/></div>
-                  <div><div style={{fontSize:9,color:"#848e9c",marginBottom:4}}>BAKİYE $</div><input type="number" value={balance} onChange={e=>setBalance(+e.target.value)} style={inp}/></div>
-                </div>
-              </div>
-
-              <div style={{background:"#161b2e",border:"1px solid #2b3158",borderRadius:14,padding:"14px",marginBottom:10}}>
-                <div style={{fontSize:10,color:"#848e9c",letterSpacing:2,marginBottom:10,fontWeight:700}}>TELEGRAM BİLDİRİMLERİ</div>
-                <div style={{display:"flex",flexDirection:"column",gap:7}}>
-                  <div><div style={{fontSize:9,color:"#848e9c",marginBottom:3}}>BOT TOKEN</div><input placeholder="1234567890:ABCdef..." value={tgToken} onChange={e=>setTgToken(e.target.value)} style={inp} type="password"/></div>
-                  <div><div style={{fontSize:9,color:"#848e9c",marginBottom:3}}>CHAT ID</div><input placeholder="-1001234567890" value={tgChat} onChange={e=>setTgChat(e.target.value)} style={inp}/></div>
-                  <button onClick={()=>tg("✅ AtikAnaliz bağlantı testi başarılı!\n\n🦅 Bildirimler aktif.")} style={{...btn("#f0b90b"),width:"100%"}}>📨 TEST ET</button>
-                  <div style={{background:"#0b0e17",borderRadius:8,padding:"10px",fontSize:10,color:"#848e9c",lineHeight:1.7}}>
-                    ① @BotFather → /newbot → Token kopyala<br/>② @userinfobot → Chat ID öğren<br/>③ Test et, hazır!
-                  </div>
-                </div>
-              </div>
-
-              <div style={{background:"#161b2e",border:"1px solid #2b3158",borderRadius:14,padding:"14px",marginBottom:10}}>
-                <div style={{fontSize:10,color:"#848e9c",letterSpacing:2,marginBottom:10,fontWeight:700}}>SES AYARLARI</div>
-                <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:10}}>
-                  <span style={{fontSize:13}}>Uygulama Sesleri</span>
-                  <button onClick={()=>setSoundOn(s=>!s)} style={{...btn(soundOn?"#0ecb81":"#848e9c","transparent",true),padding:"6px 14px"}}>
-                    {soundOn?"🔊 AÇIK":"🔇 KAPALI"}
-                  </button>
-                </div>
-                {[["tick","📡 Tarama"],["buy","🟢 Alım"],["sell","🔴 Satım"],["alarm","🔔 Alarm"],["notify","📌 Bildirim"]].map(([t,l])=>(
-                  <div key={t} style={{display:"flex",justifyContent:"space-between",alignItems:"center",background:"#0b0e17",borderRadius:8,padding:"8px 10px",marginBottom:5}}>
-                    <span style={{fontSize:12,color:"#848e9c"}}>{l}</span>
-                    <button onClick={()=>SND.play(t)} style={{...btn("#a78bfa","transparent",true),padding:"4px 10px",fontSize:10}}>▶</button>
-                  </div>
-                ))}
-              </div>
-
-              <div style={{background:"#161b2e",border:"1px solid #2b3158",borderRadius:14,padding:"14px"}}>
-                <div style={{fontSize:10,color:"#848e9c",letterSpacing:2,marginBottom:10,fontWeight:700}}>KURULUM REHBERİ</div>
-                <div style={{fontSize:11,color:"#848e9c",lineHeight:1.9,background:"#0b0e17",borderRadius:10,padding:"12px"}}>
-                  <span style={{color:"#0ecb81",fontWeight:700}}>📦 Bilgisayar Kurulumu:</span><br/>
-                  1. nodejs.org → Node.js indir<br/>
-                  2. <span style={{color:"#f0b90b",fontFamily:"JetBrains Mono,monospace",fontSize:10}}>npx create-react-app atik</span><br/>
-                  3. <span style={{color:"#f0b90b",fontFamily:"JetBrains Mono,monospace",fontSize:10}}>cd atik && npm start</span><br/><br/>
-                  <span style={{color:"#0ecb81",fontWeight:700}}>📱 Telefon (aynı WiFi):</span><br/>
-                  Bilgisayar IP: <span style={{color:"#06b6d4",fontFamily:"JetBrains Mono,monospace",fontSize:10}}>192.168.x.x:3000</span><br/><br/>
-                  <span style={{color:"#0ecb81",fontWeight:700}}>🌐 Her Yerden Erişim:</span><br/>
-                  vercel.com → ücretsiz deploy
-                </div>
-              </div>
-            </div>
-          )}
-
-          <div style={{height:80}}/>
-        </div>
-
-        {/* BOTTOM NAV */}
-        <div style={{
-          borderTop:"1px solid #161b2e",background:"#111520",
-          display:"flex",justifyContent:"space-around",
-          padding:"8px 0 22px",flexShrink:0,
-        }}>
-          {[
-            {k:"home",   icon:"🏠", lbl:"Ana Sayfa"},
-            {k:"signals",icon:"📡", lbl:"Sinyaller"},
-            {k:"chart",  icon:"📈", lbl:"Analiz"},
-            {k:"portfolio",icon:"💼",lbl:"Portföy"},
-            {k:"settings",icon:"⚙️",lbl:"Ayarlar"},
-          ].map(({k,icon,lbl})=>(
-            <button key={k} onClick={()=>{setTab(k);snd("tick");}} style={{
-              background:"none",border:"none",cursor:"pointer",
-              display:"flex",flexDirection:"column",alignItems:"center",gap:2,
-              fontFamily:"Nunito,sans-serif",
-            }}>
-              <span style={{fontSize:19}}>{icon}</span>
-              <span style={{fontSize:9,fontWeight:700,letterSpacing:.3,color:tab===k?"#0ecb81":"#848e9c",transition:"color .2s"}}>{lbl}</span>
-              {tab===k&&<div style={{width:18,height:2,borderRadius:1,background:"linear-gradient(90deg,#0ecb81,#06b6d4)"}}/>}
-            </button>
-          ))}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-/* ── GAUGE SVG ── */
-function GaugeSVG({value,color}){
-  const angle = -90 + (value/100)*180;
   return(
-    <div style={{position:"relative",width:"100%",paddingTop:"52%",overflow:"hidden"}}>
-      <svg viewBox="0 0 100 52" style={{position:"absolute",top:0,left:0,width:"100%",height:"100%"}}>
-        <path d="M6 50 A44 44 0 0 1 94 50" fill="none" stroke="#1c2340" strokeWidth="7" strokeLinecap="round"/>
-        <path d="M6 50 A44 44 0 0 1 94 50" fill="none" stroke={color} strokeWidth="7" strokeLinecap="round"
-          strokeDasharray={`${(value/100)*138} 138`} style={{transition:"all .5s"}}/>
-        <line x1="50" y1="50" x2="50" y2="14" transform={`rotate(${angle},50,50)`}
-          stroke={color} strokeWidth="2.5" strokeLinecap="round" style={{transition:"all .5s"}}/>
-        <circle cx="50" cy="50" r="3.5" fill={color}/>
-      </svg>
-    </div>
-  );
-}
-
-/* ── SIGNAL ROW ── */
-function SignalRow({coin,delay,onPress,snd}){
-  const rc = RISK_CFG[coin.risk];
-  const isLong = coin.dir==="LONG";
-  return(
-    <div className="card" onClick={()=>{snd("tick");onPress();}} style={{
-      background:"linear-gradient(135deg,#161b2e 80%,#1c2340)",
-      border:`1px solid ${rc.color}28`,borderRadius:14,
-      padding:"12px 13px",marginBottom:8,cursor:"pointer",
-      animation:`fadeUp .35s ${delay}ms ease both`,
-      borderLeft:`3px solid ${rc.color}`,
-      boxShadow:`0 2px 12px ${rc.color}08`,
-    }}>
-      {/* Top row: symbol + direction + risk */}
-      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:7}}>
-        <div style={{display:"flex",alignItems:"center",gap:7}}>
-          <span style={{fontWeight:900,fontSize:14,letterSpacing:.3}}>{coin.sym}</span>
-          <span style={{
-            background:isLong?"#0ecb8118":"#f6465d18",
-            color:isLong?"#0ecb81":"#f6465d",
-            border:`1px solid ${isLong?"#0ecb8140":"#f6465d40"}`,
-            borderRadius:6,padding:"2px 8px",fontSize:10,fontWeight:800,
-          }}>{isLong?"▲ LONG":"▼ SHORT"}</span>
-        </div>
-        <div style={{display:"flex",gap:4,alignItems:"center"}}>
-          {/* Interval badge */}
-          <span style={{background:"#1c2340",color:"#06b6d4",border:"1px solid #06b6d430",borderRadius:5,padding:"2px 6px",fontSize:9,fontWeight:700,fontFamily:"JetBrains Mono,monospace"}}>
-            {coin.interval||"15m"}
-          </span>
-          {/* Indicator badge */}
-          <span style={{background:"#1c2340",color:"#a78bfa",border:"1px solid #a78bfa30",borderRadius:5,padding:"2px 6px",fontSize:9,fontWeight:700,fontFamily:"JetBrains Mono,monospace"}}>
-            {coin.indicator||"STOCHRSI"}
-          </span>
-          <span style={{background:rc.bg,color:rc.color,border:`1px solid ${rc.color}40`,borderRadius:5,padding:"2px 7px",fontSize:9,fontWeight:700}}>{rc.icon}</span>
-        </div>
+    <div style={{padding:"0 12px 88px",position:"relative"}}>
+      {/* WS durum */}
+      <div style={{display:"flex",alignItems:"center",gap:6,marginBottom:7,padding:"5px 9px",background:wsOk?R.green+"12":R.yellow+"12",border:`1px solid ${wsOk?R.green+"40":R.yellow+"40"}`,borderRadius:8}}>
+        <div style={{width:7,height:7,borderRadius:"50%",background:wsOk?R.green:R.yellow,boxShadow:wsOk?`0 0 6px ${R.green}`:"none"}}/>
+        <span style={{fontSize:9,color:wsOk?R.green:R.yellow,fontWeight:700}}>Binance: {wsOk?"WebSocket Canlı ●":"REST API"}</span>
+        <span style={{marginLeft:"auto",fontSize:8,color:R.dim2}}>{Object.keys(canliFiyat).length}/{PAIRS.length} çift</span>
       </div>
-
-      {/* Price info */}
-      <div style={{fontSize:10,color:"#848e9c",marginBottom:6,fontFamily:"JetBrains Mono,monospace"}}>
-        Giriş: <span style={{color:"#eaecef"}}>${coin.price>1?coin.price.toFixed(4):coin.price.toFixed(5)}</span>
+      {/* Filtre */}
+      <div style={{display:"flex",gap:5,marginBottom:7}}>
+        {["TÜMÜ","AL","SAT"].map(f=><button key={f} onClick={()=>setFiltre(f)} style={{flex:1,padding:"7px",borderRadius:9,border:`1px solid ${filtre===f?R.neon:R.b}`,background:filtre===f?R.neon+"20":"transparent",color:filtre===f?R.neon:R.dim2,fontSize:10,fontWeight:700,cursor:"pointer"}}>{f}</button>)}
+        <button onClick={uret} style={{padding:"7px 10px",borderRadius:9,border:`1px solid ${R.blue}`,background:R.blue+"20",color:R.blue,fontSize:13,cursor:"pointer"}}>{yukl?"⏳":"🔄"}</button>
       </div>
-
-      {/* TP / SL / Güven */}
-      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",fontSize:10,fontFamily:"JetBrains Mono,monospace"}}>
-        <span style={{color:"#848e9c"}}>TP: <span style={{color:"#0ecb81",fontWeight:700}}>${coin.tp>1?coin.tp.toFixed(3):coin.tp.toFixed(5)}</span></span>
-        <span style={{color:"#848e9c"}}>SL: <span style={{color:"#f6465d",fontWeight:700}}>${coin.sl>1?coin.sl.toFixed(3):coin.sl.toFixed(5)}</span></span>
-        {/* Confidence bar */}
-        <div style={{display:"flex",alignItems:"center",gap:5}}>
-          <div style={{width:42,height:4,background:"#1c2340",borderRadius:2,overflow:"hidden"}}>
-            <div style={{height:"100%",width:`${coin.conf}%`,background:`linear-gradient(90deg,${rc.color}88,${rc.color})`,borderRadius:2,transition:"width .4s"}}/>
-          </div>
-          <span style={{color:rc.color,fontWeight:800,fontSize:11}}>{coin.conf}%</span>
+      {/* Aktif ind */}
+      <Card st={{padding:"7px 11px",marginBottom:7}}>
+        <div style={{display:"flex",gap:4,flexWrap:"wrap",alignItems:"center"}}>
+          <span style={{fontSize:8,color:R.dim2}}>Sinyal:</span>
+          <span style={{fontSize:9,background:R.neon+"18",color:R.neon,borderRadius:5,padding:"2px 6px",fontWeight:700}}>⏱{settings.interval}</span>
+          {indList.slice(0,4).map((v,i)=><span key={i} style={{fontSize:9,background:R.purple+"20",color:R.purple,borderRadius:5,padding:"2px 5px",fontWeight:700}}>{v}</span>)}
+          {indList.length>4&&<span style={{fontSize:8,color:R.dim2}}>+{indList.length-4}</span>}
+          <span style={{marginLeft:"auto",fontSize:8,color:R.dim2}}>en yeni üste</span>
         </div>
-      </div>
-    </div>
-  );
-}
-
-/* ── FULL COIN ROW ── */
-function FullCoinRow({coin,delay,onPress,onAlarm,snd}){
-  const [exp,setExp]=useState(false);
-  const rc=RISK_CFG[coin.risk];
-  const isLong=coin.dir==="LONG";
-  return(
-    <div style={{
-      background:"linear-gradient(135deg,#161b2e 80%,#1c2340)",
-      border:`1px solid ${rc.color}1e`,borderRadius:14,marginBottom:8,overflow:"hidden",
-      animation:`fadeUp .3s ${delay}ms ease both`,borderLeft:`3px solid ${rc.color}`,cursor:"pointer",
-      boxShadow:`0 2px 16px ${rc.color}06`,
-    }} onClick={()=>setExp(e=>!e)}>
-      <div style={{padding:"12px 12px 10px"}}>
-        <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:6}}>
-          <div>
-            <div style={{display:"flex",alignItems:"center",gap:6,marginBottom:2}}>
-              <div style={{fontSize:15,fontWeight:900}}>{coin.sym}</div>
-              {/* Interval + Indicator mini badges */}
-              <span style={{background:"#0b0e17",color:"#06b6d4",border:"1px solid #06b6d428",borderRadius:4,padding:"1px 5px",fontSize:8,fontWeight:700,fontFamily:"JetBrains Mono,monospace"}}>{coin.interval||"15m"}</span>
-              <span style={{background:"#0b0e17",color:"#a78bfa",border:"1px solid #a78bfa28",borderRadius:4,padding:"1px 5px",fontSize:8,fontWeight:700,fontFamily:"JetBrains Mono,monospace"}}>{coin.indicator||"STOCHRSI"}</span>
-            </div>
-            <div style={{fontSize:18,fontWeight:900,color:coin.change24>=0?"#0ecb81":"#f6465d",fontFamily:"JetBrains Mono,monospace"}}>
-              ${coin.price>1?coin.price.toFixed(4):coin.price.toFixed(5)}
-            </div>
-            <div style={{fontSize:10,color:coin.change24>=0?"#0ecb81":"#f6465d"}}>{coin.change24>=0?"▲":"▼"}{Math.abs(coin.change24).toFixed(2)}%</div>
-          </div>
-          <div style={{textAlign:"right"}}>
-            <span style={{
-              background:isLong?"#0ecb8115":"#f6465d15",
-              color:isLong?"#0ecb81":"#f6465d",
-              border:`1px solid ${isLong?"#0ecb8133":"#f6465d33"}`,
-              borderRadius:7,padding:"3px 9px",fontSize:11,fontWeight:900,display:"block",marginBottom:5,
-            }}>{isLong?"▲ LONG":"▼ SHORT"}</span>
-            <div style={{fontSize:22,fontWeight:900,color:rc.color,lineHeight:1}}>{coin.conf}%</div>
-            <div style={{fontSize:9,color:rc.color}}>{rc.icon} {rc.lbl.toUpperCase()}</div>
-          </div>
-        </div>
-        {/* Long/Short bar */}
-        <div style={{height:4,borderRadius:2,background:"#1c2340",overflow:"hidden"}}>
-          <div style={{height:"100%",width:`${coin.ls}%`,borderRadius:2,background:`linear-gradient(90deg,#0ecb8144,#0ecb81)`,transition:"width .5s"}}/>
-        </div>
-        <div style={{display:"flex",justifyContent:"space-between",fontSize:9,color:"#848e9c",marginTop:3}}>
-          <span>LONG {coin.ls}%</span><span>SHORT {coin.ss}%</span>
-        </div>
-        {/* TP/SL row */}
-        <div style={{display:"flex",gap:8,marginTop:7,fontSize:10,fontFamily:"JetBrains Mono,monospace"}}>
-          <span style={{color:"#848e9c"}}>TP: <span style={{color:"#0ecb81",fontWeight:700}}>${coin.tp>1?coin.tp.toFixed(3):coin.tp.toFixed(5)}</span></span>
-          <span style={{color:"#2b3158"}}>|</span>
-          <span style={{color:"#848e9c"}}>SL: <span style={{color:"#f6465d",fontWeight:700}}>${coin.sl>1?coin.sl.toFixed(3):coin.sl.toFixed(5)}</span></span>
-        </div>
-      </div>
-      {exp&&(
-        <div style={{borderTop:"1px solid #1c2340",padding:"9px 12px",display:"flex",gap:6}} onClick={e=>e.stopPropagation()}>
-          <button onClick={()=>{onPress();snd("tick");}} style={{flex:1,padding:"7px",borderRadius:7,border:"1px solid #a78bfa44",background:"#a78bfa15",color:"#a78bfa",fontSize:10,fontWeight:700,fontFamily:"Nunito,sans-serif",cursor:"pointer"}}>📊 Grafik</button>
-          <button onClick={()=>onAlarm(coin.s,coin.price*1.02,"above")} style={{flex:1,padding:"7px",borderRadius:7,border:"1px solid #0ecb8144",background:"#0ecb8115",color:"#0ecb81",fontSize:10,fontWeight:700,fontFamily:"Nunito,sans-serif",cursor:"pointer"}}>🔔 +2%</button>
-          <button onClick={()=>onAlarm(coin.s,coin.price*0.98,"below")} style={{flex:1,padding:"7px",borderRadius:7,border:"1px solid #f6465d44",background:"#f6465d15",color:"#f6465d",fontSize:10,fontWeight:700,fontFamily:"Nunito,sans-serif",cursor:"pointer"}}>🔔 -2%</button>
+      </Card>
+      {yukl&&!liste.length&&(
+        <div style={{display:"flex",flexDirection:"column",alignItems:"center",padding:36,gap:10}}>
+          <div style={{width:32,height:32,border:`3px solid ${R.neon}`,borderTopColor:"transparent",borderRadius:"50%",animation:"spin 1s linear infinite"}}/>
+          <div style={{fontSize:12,color:R.dim2}}>Binance verileri çekiliyor...</div>
         </div>
       )}
+      <div style={{display:"flex",flexDirection:"column",gap:6}}>
+        {gorunen.map((s,i)=>{
+          const isBull=s.dir==="AL",strong=s.str>=77;
+          const col=isBull?(strong?R.green:R.yellow):(strong?R.red:R.yellow);
+          const ageMs=now-s.ts,fresh=ageMs<60000;
+          const cf=canliFiyat[s.pair];
+          return(
+            <Card key={s.pair+"_"+i} st={{padding:"9px 11px",border:`1px solid ${fresh?col+"60":col+"20"}`}} onClick={()=>setSecili(s)}>
+              {fresh&&<div style={{position:"absolute",top:0,left:0,right:0,height:2,background:`linear-gradient(to right,${col},transparent)`,borderRadius:"14px 14px 0 0"}}/>}
+              <div style={{display:"flex",alignItems:"center",gap:9}}>
+                <div style={{width:36,height:36,borderRadius:10,background:(PC[s.pair]||R.neon)+"20",border:`1.5px solid ${PC[s.pair]||R.neon}40`,display:"flex",alignItems:"center",justifyContent:"center",fontSize:9,fontWeight:900,color:PC[s.pair]||R.neon,flexShrink:0}}>{s.pair.split("/")[0]}</div>
+                <div style={{flex:1,minWidth:0}}>
+                  <div style={{display:"flex",alignItems:"center",gap:4,marginBottom:3}}>
+                    <span style={{fontWeight:800,fontSize:12,color:R.text}}>{s.pair}</span>
+                    <SBadge dir={s.dir} str={s.str}/>
+                    <span style={{fontSize:9,color:fresh?col:R.dim2,fontWeight:fresh?700:400,marginLeft:"auto"}}>{fresh?"🔴 ":""}{ageFmt(ageMs)}</span>
+                  </div>
+                  <div style={{display:"flex",alignItems:"center",gap:4,marginBottom:3}}>
+                    <div style={{flex:1,height:3,background:R.b,borderRadius:2,overflow:"hidden"}}><div style={{width:`${s.str}%`,height:"100%",background:col,transition:"width 1s"}}/></div>
+                    <span style={{fontSize:9,color:col,fontWeight:700,flexShrink:0}}>%{s.str}</span>
+                  </div>
+                  <div style={{display:"flex",gap:5}}>
+                    <span style={{fontSize:8,color:R.dim2}}>⏱{s.interval}</span>
+                    <span style={{fontSize:8,color:R.green}}>TP+%{s.tp}</span>
+                    <span style={{fontSize:8,color:R.red}}>SL-%{s.sl}</span>
+                    <span style={{fontSize:8,color:R.dim}}>👆 Graf</span>
+                  </div>
+                </div>
+                <div style={{textAlign:"right",flexShrink:0}}>
+                  <div style={{fontSize:12,fontWeight:800,color:cf?R.neon:R.text,fontFamily:"monospace"}}>${pFmt(cf?.price||s.price)}</div>
+                  <div style={{fontSize:9,fontWeight:700,color:s.change>=0?R.green:R.red}}>{s.change>=0?"+":""}%{Math.abs(s.change).toFixed(2)}</div>
+                  {cf&&<div style={{fontSize:7,color:R.green}}>● canlı</div>}
+                </div>
+              </div>
+            </Card>
+          );
+        })}
+      </div>
+      {secili&&<SModal sig={secili} onClose={()=>setSecili(null)}/>}
     </div>
   );
 }
 
-/* ── POSITION CARD ── */
-function PositionCard({pos,onClose}){
-  const isPos=pos.pnl>=0;
+function Portfoy(){
+  const {trades,closeTrade,addNotif,settings}=useApp();
+  const [tab,setTab]=useState(0);
+  const [prices,setPrices]=useState({});
+  const kapandi=useRef(new Set());
+  useEffect(()=>{
+    const load=()=>fetchPrices().then(d=>{if(d)setPrices(d);});
+    load();const t=setInterval(load,8000);return()=>clearInterval(t);
+  },[]);
+  useEffect(()=>{
+    if(!settings.autopilot||!Object.keys(prices).length)return;
+    trades.filter(t=>!t.closed&&!kapandi.current.has(t.id)).forEach(tr=>{
+      const p=prices[tr.pair]?.price;if(!p)return;
+      const m=tr.dir==="LONG"?1:-1,pct=((p-tr.entry)/tr.entry)*100*tr.leverage*m;
+      if(pct>=(settings.tpPct||5)){kapandi.current.add(tr.id);closeTrade(tr.id);addNotif({type:"BUY",title:`🤖 ${tr.pair} TP! +%${pct.toFixed(1)}`,body:"Otopilot kar aldı"});}
+      else if(pct<=-(settings.slPct||2)){kapandi.current.add(tr.id);closeTrade(tr.id);addNotif({type:"SELL",title:`🤖 ${tr.pair} SL! -%${Math.abs(pct).toFixed(1)}`,body:"Otopilot zarar kesti"});}
+    });
+  },[prices]);
+  const kz=tr=>{const p=prices[tr.pair]?.price||tr.entry,m=tr.dir==="LONG"?1:-1,pct=((p-tr.entry)/tr.entry)*100*tr.leverage*m;return{pct:pct.toFixed(2),usd:(tr.size*tr.entry*(pct/100)).toFixed(2)};};
+  const doClose=tr=>{const k=kz(tr);kapandi.current.add(tr.id);closeTrade(tr.id);addNotif({type:+k.usd>=0?"BUY":"SELL",title:`${tr.pair} Kapatıldı`,body:`${+k.usd>=0?"+":""}$${k.usd}`});};
+  const acik=trades.filter(t=>!t.closed),kapali=trades.filter(t=>t.closed);
+  const aPnl=acik.reduce((s,t)=>s+(+kz(t).usd),0),kPnl=kapali.reduce((s,t)=>s+(+kz(t).usd),0);
   return(
-    <div style={{background:isPos?"#0ecb8108":"#f6465d08",border:`1px solid ${isPos?"#0ecb8122":"#f6465d22"}`,borderRadius:12,padding:"11px 12px",marginBottom:7,borderLeft:`3px solid ${isPos?"#0ecb81":"#f6465d"}`}}>
-      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:6}}>
-        <div style={{display:"flex",gap:7,alignItems:"center"}}>
-          <span style={{fontWeight:800}}>{pos.sym}/USDT</span>
-          <span style={{background:pos.dir==="LONG"?"#0ecb8115":"#f6465d15",color:pos.dir==="LONG"?"#0ecb81":"#f6465d",border:`1px solid ${pos.dir==="LONG"?"#0ecb8133":"#f6465d33"}`,borderRadius:5,padding:"1px 6px",fontSize:10,fontWeight:800}}>{pos.dir}</span>
-          <span style={{fontSize:10,color:"#848e9c"}}>{pos.lev}x</span>
-          {pos.auto&&<span style={{fontSize:9,color:"#a78bfa",background:"#a78bfa15",borderRadius:4,padding:"1px 5px"}}>OTO</span>}
+    <div style={{padding:"0 12px 88px"}}>
+      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:7,marginBottom:10}}>
+        {[["Açık",`${acik.length} adet`,R.blue],["Kapanan",`${kapali.length} adet`,R.purple],["Açık K/Z",`${aPnl>=0?"+":""}$${aPnl.toFixed(0)}`,aPnl>=0?R.green:R.red],["Net K/Z",`${kPnl>=0?"+":""}$${kPnl.toFixed(0)}`,R.neon]].map(([l,v,c],i)=><Card key={i} st={{padding:"11px 13px"}} glow={c}><div style={{fontSize:9,color:R.dim2,marginBottom:3}}>{l}</div><div style={{fontSize:16,fontWeight:900,color:c,fontFamily:"monospace"}}>{v}</div></Card>)}
+      </div>
+      <div style={{display:"flex",gap:6,marginBottom:10}}>
+        {["Açık İşlemler","Tamamlananlar"].map((l,i)=><button key={i} onClick={()=>setTab(i)} style={{flex:1,padding:"8px",borderRadius:9,border:`1px solid ${tab===i?R.neon:R.b}`,background:tab===i?R.neon+"20":"transparent",color:tab===i?R.neon:R.dim2,fontSize:10,fontWeight:tab===i?700:400,cursor:"pointer"}}>{l}</button>)}
+      </div>
+      {tab===0&&<div style={{display:"flex",flexDirection:"column",gap:7}}>
+        {!acik.length?<Card st={{padding:26,textAlign:"center"}}><div style={{fontSize:30,marginBottom:7}}>📭</div><div style={{color:R.dim2,fontSize:12}}>Açık işlem yok</div><div style={{color:R.dim,fontSize:10,marginTop:3}}>Sinyaller → işlem aç</div></Card>
+        :acik.map(tr=>{const k=kz(tr),ud=+k.usd,col=ud>=0?R.green:R.red,pc=PC[tr.pair]||R.neon;return(
+          <Card key={tr.id} st={{padding:"11px 13px"}} glow={col}>
+            {tr.auto&&<div style={{position:"absolute",top:7,right:11,fontSize:9,color:R.purple}}>🤖 Oto</div>}
+            <div style={{display:"flex",justifyContent:"space-between",marginBottom:9}}>
+              <div style={{display:"flex",alignItems:"center",gap:7}}>
+                <div style={{width:36,height:36,borderRadius:10,background:pc+"20",border:`1.5px solid ${pc}50`,display:"flex",alignItems:"center",justifyContent:"center",fontSize:9,fontWeight:900,color:pc}}>{tr.pair.split("/")[0]}</div>
+                <div><div style={{fontSize:12,fontWeight:800,color:R.text}}>{tr.pair}</div>
+                <div style={{display:"flex",gap:4,marginTop:2}}>
+                  <span style={{fontSize:9,background:(tr.dir==="LONG"?R.green:R.red)+"20",color:tr.dir==="LONG"?R.green:R.red,border:`1px solid ${tr.dir==="LONG"?R.green:R.red}50`,borderRadius:5,padding:"1px 6px",fontWeight:800}}>{tr.dir==="LONG"?"▲ LONG":"▼ SHORT"}</span>
+                  <span style={{fontSize:8,color:R.orange,background:R.orange+"20",borderRadius:4,padding:"1px 5px"}}>{tr.leverage}x</span>
+                </div></div>
+              </div>
+              <div style={{textAlign:"right"}}><div style={{fontSize:16,fontWeight:900,color:col,fontFamily:"monospace"}}>{ud>=0?"+":""}${k.usd}</div><div style={{fontSize:10,fontWeight:700,color:col}}>{+k.pct>=0?"+":""}%{k.pct}</div></div>
+            </div>
+            <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:5,marginBottom:7}}>
+              {[["Giriş","$"+pFmt(tr.entry),R.dim2],["Miktar",tr.size,R.text],["Borsa",tr.exchange,R.blue]].map(([l,v,c],j)=><div key={j} style={{background:R.bg,borderRadius:7,padding:"5px 7px"}}><div style={{fontSize:8,color:R.dim,marginBottom:1}}>{l}</div><div style={{fontSize:10,fontWeight:700,color:c}}>{v}</div></div>)}
+            </div>
+            <div style={{display:"flex",gap:5}}>
+              <div style={{flex:1,background:R.green+"10",borderRadius:7,padding:"4px 7px",display:"flex",justifyContent:"space-between"}}><span style={{fontSize:9,color:R.dim2}}>TP</span><span style={{fontSize:9,color:R.green,fontWeight:700}}>+%{tr.tp}</span></div>
+              <div style={{flex:1,background:R.red+"10",borderRadius:7,padding:"4px 7px",display:"flex",justifyContent:"space-between"}}><span style={{fontSize:9,color:R.dim2}}>SL</span><span style={{fontSize:9,color:R.red,fontWeight:700}}>-%{tr.sl}</span></div>
+              <button onClick={()=>doClose(tr)} style={{background:R.red+"20",border:`1px solid ${R.red}`,borderRadius:7,padding:"4px 11px",color:R.red,fontSize:10,fontWeight:800,cursor:"pointer"}}>✕</button>
+            </div>
+          </Card>
+        );})}
+      </div>}
+      {tab===1&&<div style={{display:"flex",flexDirection:"column",gap:6}}>
+        {!kapali.length?<Card st={{padding:26,textAlign:"center"}}><div style={{fontSize:30,marginBottom:7}}>📊</div><div style={{color:R.dim2,fontSize:12}}>Tamamlanan yok</div></Card>
+        :kapali.map(tr=>{const k=kz(tr),ud=+k.usd,col=ud>=0?R.green:R.red;return(
+          <Card key={tr.id} st={{padding:"10px 13px"}}>
+            <div style={{display:"flex",alignItems:"center",gap:9}}>
+              <div style={{width:32,height:32,borderRadius:9,background:col+"20",display:"flex",alignItems:"center",justifyContent:"center",fontSize:14}}>{ud>=0?"↗":"↙"}</div>
+              <div style={{flex:1}}><div style={{fontSize:12,fontWeight:700,color:R.text}}>{tr.pair} <span style={{fontSize:9,color:R.dim2}}>{tr.dir}·{tr.leverage}x{tr.auto?" 🤖":""}</span></div><div style={{fontSize:9,color:R.dim2}}>Giriş: ${pFmt(tr.entry)} · {ageFmt(Date.now()-(tr.closedAt||tr.openedAt))}</div></div>
+              <div style={{textAlign:"right"}}><div style={{fontSize:13,fontWeight:800,color:col}}>{ud>=0?"+":""}${k.usd}</div><div style={{fontSize:9,color:col}}>{+k.pct>=0?"+":""}%{k.pct}</div></div>
+            </div>
+          </Card>
+        );})}
+      </div>}
+    </div>
+  );
+}
+
+function Ayarlar(){
+  const {settings,setSetting,addNotif}=useApp();
+  const [saved,setSaved]=useState(false);
+  const [started,setStarted]=useState(false);
+  const [catTab,setCatTab]=useState("Osilatör");
+  const actx=useRef(null);
+  const aktif=Object.entries(settings.ind).filter(([,v])=>v).map(([k])=>k);
+  const set=(k,v)=>setSetting(k,v);
+  const indToggle=k=>setSetting("ind",{...settings.ind,[k]:!settings.ind[k]});
+  const prvSnd=name=>{try{if(!actx.current)actx.current=new(window.AudioContext||window.webkitAudioContext)();playSnd(name,actx.current);}catch{}};
+  const save=()=>{setSaved(true);setTimeout(()=>setSaved(false),2000);};
+  const start=()=>{setStarted(true);addNotif({type:"INFO",title:"🚀 Sinyaller Başlatıldı!",body:`${settings.exchange} · ${settings.interval} · ${aktif.length} indikatör aktif`});setTimeout(()=>setStarted(false),3000);};
+  const share=async()=>{const u=window.location.href;if(navigator.share){try{await navigator.share({title:"ATİK ANALİZ",text:"Vadeli İşlem Platformu 🚀",url:u});return;}catch{}}try{await navigator.clipboard.writeText(u);addNotif({type:"INFO",title:"📋 Kopyalandı!",body:"Link panoya kopyalandı"});}catch{}};
+  return(
+    <div style={{padding:"0 12px 88px"}}>
+      {/* Profil */}
+      <Card st={{padding:14,marginBottom:10}} glow={R.purple}>
+        <div style={{display:"flex",alignItems:"center",gap:11}}>
+          <div style={{width:52,height:52,borderRadius:"50%",background:`linear-gradient(135deg,${R.neon},${R.blue})`,display:"flex",alignItems:"center",justifyContent:"center",fontSize:20,fontWeight:900,flexShrink:0}}>A</div>
+          <div style={{flex:1}}><div style={{fontWeight:900,fontSize:16,color:R.text}}>Ayhan</div><div style={{fontSize:10,color:R.dim2,marginBottom:4}}>Pro · Vadeli İşlem</div><div style={{display:"flex",gap:4}}>{[["✓ Doğrulandı",R.neon],["Pro",R.purple],[settings.exchange,R.blue]].map(([l,c],i)=><span key={i} style={{fontSize:8,background:c+"20",color:c,borderRadius:4,padding:"2px 6px"}}>{l}</span>)}</div></div>
         </div>
-        <span style={{fontSize:15,fontWeight:900,color:isPos?"#0ecb81":"#f6465d",fontFamily:"JetBrains Mono,monospace"}}>{isPos?"+":""}{pos.pnl?.toFixed(2)}$</span>
+      </Card>
+      {/* Otopilot */}
+      <Sec label="Otopilot" icon="🤖"/>
+      <Card st={{padding:13,marginBottom:10}} glow={settings.autopilot?R.purple:null}>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:settings.autopilot?11:0}}>
+          <div><div style={{fontSize:13,fontWeight:800,color:settings.autopilot?R.purple:R.text}}>🤖 Otopilot</div><div style={{fontSize:9,color:R.dim2,marginTop:2}}>{settings.autopilot?"Aktif · TP/SL otomatik":"Kapalı"}</div></div>
+          <Toggle on={!!settings.autopilot} set={v=>set("autopilot",v)} col={R.purple}/>
+        </div>
+        {settings.autopilot&&<div style={{background:R.purple+"10",borderRadius:9,padding:11,display:"grid",gridTemplateColumns:"1fr 1fr",gap:9}}>
+          <div><div style={{fontSize:9,color:R.dim2,marginBottom:5}}>Maks. Kar TP (%)</div><PM v={settings.tpPct||5} set={v=>set("tpPct",v)} min={1} max={100} suf="%"/></div>
+          <div><div style={{fontSize:9,color:R.dim2,marginBottom:5}}>Min. Zarar SL (%)</div><PM v={settings.slPct||2} set={v=>set("slPct",v)} min={1} max={50} suf="%"/></div>
+        </div>}
+      </Card>
+      {/* Borsa */}
+      <Sec label="Borsa" icon="🏦"/>
+      <Card st={{padding:13,marginBottom:10}}>
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:5,marginBottom:9}}>
+          {BORSALAR.map(b=><button key={b} onClick={()=>set("exchange",b)} style={{padding:"8px",borderRadius:9,border:`1.5px solid ${settings.exchange===b?R.neon:R.b}`,background:settings.exchange===b?R.neon+"20":"transparent",color:settings.exchange===b?R.neon:R.dim2,fontSize:10,fontWeight:700,cursor:"pointer"}}>{b==="Binance"?"🟡":b==="Bybit"?"🟠":b==="OKX"?"⚫":"🟢"} {b}</button>)}
+        </div>
+        {[["API Anahtarı","apiKey"],["Gizli Anahtar","apiSecret"]].map(([l,k],i)=><div key={k} style={{marginBottom:7}}><div style={{fontSize:9,color:R.dim2,marginBottom:3}}>{l}</div><input value={settings[k]||""} onChange={e=>set(k,e.target.value)} placeholder={l} type={i===1?"password":"text"} style={{width:"100%",background:R.bg,border:`1px solid ${R.b2}`,borderRadius:8,padding:"8px 11px",color:R.text,fontSize:11,outline:"none",fontFamily:"inherit",boxSizing:"border-box"}}/></div>)}
+        <div style={{display:"flex",alignItems:"center",gap:7,marginTop:7,paddingTop:7,borderTop:`1px solid ${R.b}`}}><div style={{width:7,height:7,borderRadius:"50%",background:R.green,boxShadow:`0 0 7px ${R.green}`}}/><span style={{fontSize:10,color:R.green}}>Vadeli Aktif ✓</span></div>
+      </Card>
+      {/* Zaman */}
+      <Sec label="Zaman Dilimi" icon="⏱"/>
+      <Card st={{padding:13,marginBottom:10}}>
+        <div style={{display:"flex",flexWrap:"wrap",gap:5}}>{ZAMANLAR.map(z=><button key={z} onClick={()=>set("interval",z)} style={{padding:"6px 11px",borderRadius:8,border:`1.5px solid ${settings.interval===z?R.neon:R.b}`,background:settings.interval===z?R.neon+"20":"transparent",color:settings.interval===z?R.neon:R.dim2,fontSize:10,fontWeight:700,cursor:"pointer"}}>{z}</button>)}</div>
+        <div style={{marginTop:7,fontSize:9,color:R.dim2}}>Seçili: <span style={{color:R.neon,fontWeight:700}}>{settings.interval}</span></div>
+      </Card>
+      {/* İndikatörler */}
+      <Sec label={`İndikatörler (${aktif.length} seçili)`} icon="📊"/>
+      {aktif.length>0&&<div style={{display:"flex",flexWrap:"wrap",gap:4,marginBottom:7,padding:"7px 9px",background:R.neon+"08",border:`1px solid ${R.neon}20`,borderRadius:9}}><span style={{fontSize:8,color:R.dim2,width:"100%",marginBottom:2}}>SEÇİLİ — tıklayınca kaldır:</span>{aktif.map((v,i)=><span key={i} onClick={()=>indToggle(v)} style={{fontSize:9,background:R.neon+"20",color:R.neon,borderRadius:5,padding:"2px 7px",fontWeight:700,cursor:"pointer"}}>{v} ×</span>)}</div>}
+      <Card st={{padding:13,marginBottom:10}}>
+        <div style={{display:"flex",gap:3,marginBottom:9,flexWrap:"wrap"}}>{Object.keys(TUM_IND).map(k=><button key={k} onClick={()=>setCatTab(k)} style={{padding:"4px 8px",borderRadius:7,border:`1px solid ${catTab===k?R.purple:R.b}`,background:catTab===k?R.purple+"20":"transparent",color:catTab===k?R.purple:R.dim2,fontSize:9,fontWeight:700,cursor:"pointer"}}>{k}</button>)}</div>
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:5}}>
+          {TUM_IND[catTab].map(v=>{const on=!!settings.ind[v];return(
+            <div key={v} onClick={()=>indToggle(v)} style={{display:"flex",alignItems:"center",justifyContent:"space-between",background:on?R.neon+"10":R.bg,border:`1px solid ${on?R.neon+"40":R.b}`,borderRadius:9,padding:"7px 10px",cursor:"pointer",transition:"all .2s"}}>
+              <span style={{fontSize:10,fontWeight:700,color:on?R.neon:R.dim2}}>{v}</span>
+              <div style={{width:15,height:15,borderRadius:"50%",background:on?R.neon:"transparent",border:`2px solid ${on?R.neon:R.dim}`,display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0}}>{on&&<span style={{fontSize:7,color:"#000",fontWeight:900}}>✓</span>}</div>
+            </div>
+          );})}
+        </div>
+      </Card>
+      {/* Kaldıraç */}
+      <Sec label="Kaldıraç" icon="⚡"/>
+      <Card st={{padding:13,marginBottom:10}}>
+        <PM v={settings.leverage} set={v=>set("leverage",v)} min={1} max={125} suf="x"/>
+        <div style={{display:"flex",gap:4,marginTop:9,flexWrap:"wrap"}}>{[1,5,10,20,50,75,100,125].map(v=><button key={v} onClick={()=>set("leverage",v)} style={{flex:1,minWidth:27,padding:"4px 2px",borderRadius:6,border:`1px solid ${settings.leverage===v?R.orange:R.b}`,background:settings.leverage===v?R.orange+"20":"transparent",color:settings.leverage===v?R.orange:R.dim2,fontSize:8,fontWeight:700,cursor:"pointer"}}>{v}x</button>)}</div>
+        <div style={{marginTop:7,background:settings.leverage>50?R.red+"10":settings.leverage>25?R.orange+"10":R.green+"10",borderRadius:7,padding:"5px",textAlign:"center"}}><span style={{fontSize:10,fontWeight:700,color:settings.leverage>50?R.red:settings.leverage>25?R.orange:R.green}}>{settings.leverage>50?"⚠️ Çok Yüksek Risk":settings.leverage>25?"⚡ Yüksek Risk":"✅ Güvenli"}</span></div>
+      </Card>
+      {/* Sermaye */}
+      <Sec label="Sermaye" icon="💰"/>
+      <Card st={{padding:13,marginBottom:10}}>
+        <PM v={settings.capital} set={v=>set("capital",v)} min={1} max={100} suf="%"/>
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:7,marginTop:9}}>
+          {[["İşlem Başı","$"+(59582*settings.capital/100).toFixed(0),R.green],["Kaldıraçlı","$"+(59582*settings.capital/100*settings.leverage).toFixed(0),R.orange]].map(([l,v,c],i)=><div key={i} style={{background:R.bg,borderRadius:8,padding:"7px 9px"}}><div style={{fontSize:8,color:R.dim2,marginBottom:2}}>{l}</div><div style={{fontSize:13,fontWeight:800,color:c,fontFamily:"monospace"}}>{v}</div></div>)}
+        </div>
+      </Card>
+      {/* Bildirim & Ses */}
+      <Sec label="Bildirim & Ses" icon="🔔"/>
+      <Card st={{padding:13,marginBottom:10}}>
+        {[["📱 Uygulama","notif"],["✈️ Telegram","telegram"]].map(([l,k])=><div key={k} style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"8px 0",borderBottom:`1px solid ${R.b}`}}><span style={{fontSize:12,color:R.text}}>{l}</span><Toggle on={!!settings[k]} set={v=>set(k,v)}/></div>)}
+        <div style={{padding:"8px 0",borderBottom:`1px solid ${R.b}`}}>
+          <div style={{fontSize:11,color:R.text,marginBottom:7}}>🔊 MSN Sesi</div>
+          <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:4}}>{MSN.map(n=><button key={n} onClick={()=>{set("msnSound",n);prvSnd(n);}} style={{padding:"5px 7px",borderRadius:8,border:`1px solid ${settings.msnSound===n?R.neon:R.b}`,background:settings.msnSound===n?R.neon+"20":"transparent",color:settings.msnSound===n?R.neon:R.dim2,fontSize:9,fontWeight:700,cursor:"pointer"}}>🔔 {n}</button>)}</div>
+        </div>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"8px 0"}}><span style={{fontSize:12,color:R.text}}>🔊 Ses</span><Toggle on={!!settings.sound} set={v=>set("sound",v)}/></div>
+      </Card>
+      {/* Kaydet / Başlat */}
+      <div style={{display:"flex",gap:9,marginBottom:10}}>
+        <button onClick={save} style={{flex:1,padding:"13px",borderRadius:13,border:`1.5px solid ${saved?R.green:R.neon}`,background:saved?R.green+"20":"transparent",color:saved?R.green:R.neon,fontSize:12,fontWeight:900,cursor:"pointer",transition:"all .3s"}}>{saved?"✅ Kaydedildi!":"💾 Kaydet"}</button>
+        <button onClick={start} style={{flex:1,padding:"13px",borderRadius:13,border:"none",background:started?R.green:`linear-gradient(135deg,${R.neon},${R.blue})`,color:"#000",fontSize:12,fontWeight:900,cursor:"pointer",transition:"all .3s"}}>{started?"🚀 Başlatıldı!":"📡 Başlat"}</button>
       </div>
-      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:3,fontSize:10,color:"#848e9c",marginBottom:8,fontFamily:"JetBrains Mono,monospace"}}>
-        <span>G: <span style={{color:"#eaecef"}}>${pos.entry?.toFixed(4)}</span></span>
-        <span>TP: <span style={{color:"#0ecb81"}}>${pos.tp?.toFixed(4)}</span></span>
-        <span>SL: <span style={{color:"#f6465d"}}>${pos.sl?.toFixed(4)}</span></span>
-      </div>
-      <button onClick={onClose} style={{width:"100%",padding:"8px",borderRadius:8,border:"1px solid #f6465d44",background:"#f6465d15",color:"#f6465d",fontFamily:"Nunito,sans-serif",fontWeight:700,fontSize:11,cursor:"pointer"}}>🔒 Kapat</button>
+      {/* Paylaş */}
+      <Sec label="Paylaş" icon="📤"/>
+      <Card st={{padding:13,marginBottom:10}} glow={R.blue}>
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:7,marginBottom:9}}>
+          {[{icon:"📱",label:"WhatsApp",col:"#25d366",fn:()=>window.open(`https://wa.me/?text=${encodeURIComponent("ATİK ANALİZ 🚀\n"+window.location.href)}`)},{icon:"✈️",label:"Telegram",col:"#0088cc",fn:()=>window.open(`https://t.me/share/url?url=${encodeURIComponent(window.location.href)}&text=${encodeURIComponent("ATİK ANALİZ 🚀")}`)},{icon:"🔗",label:"Paylaş",col:R.neon,fn:share}].map(({icon,label,col,fn})=><button key={label} onClick={fn} style={{display:"flex",flexDirection:"column",alignItems:"center",gap:4,padding:"11px 5px",borderRadius:11,border:`1px solid ${col}30`,background:col+"10",color:col,fontSize:10,fontWeight:700,cursor:"pointer"}}><span style={{fontSize:20}}>{icon}</span><span>{label}</span></button>)}
+        </div>
+        <button onClick={async()=>{try{await navigator.clipboard.writeText(window.location.href);addNotif({type:"INFO",title:"📋 Kopyalandı!",body:"Link panoya kopyalandı"});}catch{}}} style={{width:"100%",padding:"8px",borderRadius:9,border:`1px solid ${R.b}`,background:"transparent",color:R.dim2,fontSize:11,cursor:"pointer"}}>📋 Linki Kopyala</button>
+      </Card>
+      <Card st={{padding:13,textAlign:"center"}}>
+        <div style={{fontWeight:900,fontSize:14,background:`linear-gradient(90deg,${R.neon},${R.blue})`,WebkitBackgroundClip:"text",WebkitTextFillColor:"transparent",marginBottom:3}}>ATİK ANALİZ v10</div>
+        <div style={{fontSize:9,color:R.dim2}}>Vadeli İşlem · Binance Canlı API · © 2024</div>
+      </Card>
     </div>
   );
 }
 
-/* ── ALARM ROW ── */
-function AlarmRow({alarm,onDelete}){
+// ════════════════════════════════════════════
+// ANA UYGULAMA
+// ════════════════════════════════════════════
+const TABS=[{id:"home",icon:"🏠",label:"Ana Sayfa"},{id:"signals",icon:"📡",label:"Sinyaller"},{id:"trades",icon:"💼",label:"Portföy"},{id:"settings",icon:"⚙️",label:"Ayarlar"}];
+
+export default function ATIKAnaliz(){
+  const [tab,setTab]=useState("home");
+  const [clock,setClock]=useState(new Date());
+  const [pulse,setPulse]=useState(true);
+  const [btc,setBtc]=useState({price:84200,change:0});
+  const [badge,setBadge]=useState(0);
+  const [settings,setSettings]=useState({exchange:"Binance",apiKey:"",apiSecret:"",leverage:10,capital:50,interval:"15m",notif:true,sound:true,telegram:false,msnSound:"Message",autopilot:false,tpPct:5,slPct:2,ind:{...DEF_IND}});
+  const [trades,setTrades]=useState([]);
+  const [notifs,setNotifs]=useState([]);
+
+  const setSetting=(k,v)=>setSettings(s=>({...s,[k]:v}));
+  const addTrade=t=>setTrades(p=>[t,...p]);
+  const closeTrade=id=>setTrades(p=>p.map(t=>t.id===id?{...t,closed:true,closedAt:Date.now()}:t));
+  const addNotif=n=>{setNotifs(p=>[{...n,id:Date.now(),ts:Date.now()},...p.slice(0,19)]);if(tab!=="signals")setBadge(b=>b+1);};
+
+  const store={settings,setSetting,trades,addTrade,closeTrade,notifs,addNotif};
+
+  // BTC canlı
+  useEffect(()=>{
+    const load=async()=>{try{const r=await fetch("https://api.binance.com/api/v3/ticker/24hr?symbol=BTCUSDT",{signal:AbortSignal.timeout(5000)});const d=await r.json();if(d.lastPrice)setBtc({price:+d.lastPrice,change:+d.priceChangePercent});}catch{}};
+    load();
+    const t1=setInterval(load,5000);
+    const t2=setInterval(()=>{setClock(new Date());setPulse(p=>!p);},1000);
+    return()=>{clearInterval(t1);clearInterval(t2);};
+  },[]);
+
+  // Periyodik bildirim
+  useEffect(()=>{
+    if(!settings.notif)return;
+    const t=setInterval(()=>{
+      const p=PAIRS[~~(Math.random()*PAIRS.length)];
+      const dir=Math.random()>.5?"BUY":"SELL";
+      const str=~~rnd(65,95);
+      addNotif({type:dir,title:`${p} ${dir==="BUY"?"AL":"SAT"} Sinyali! %${str}`,body:`Güç: %${str} · ${settings.interval} · ${settings.exchange}`});
+    },25000);
+    return()=>clearInterval(t);
+  },[settings.notif]);
+
+  useEffect(()=>{if(tab==="signals")setBadge(0);},[tab]);
+
+  const pages={home:<AnaSayfa/>,signals:<Sinyaller/>,trades:<Portfoy/>,settings:<Ayarlar/>};
+
   return(
-    <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",background:alarm.triggered?"#ffffff05":"#0ecb8108",border:`1px solid ${alarm.triggered?"#2b3158":"#0ecb8122"}`,borderRadius:9,padding:"9px 12px",marginBottom:5}}>
-      <div style={{fontSize:11}}>
-        <span style={{fontWeight:800,color:alarm.triggered?"#848e9c":"#eaecef"}}>{alarm.sym}/USDT</span>
-        <span style={{color:"#848e9c",margin:"0 5px"}}>{alarm.type==="above"?"↑":"↓"}</span>
-        <span style={{color:alarm.triggered?"#848e9c":"#0ecb81",fontFamily:"JetBrains Mono,monospace"}}>${alarm.price}</span>
-        {alarm.triggered&&<span style={{marginLeft:7,fontSize:9,color:"#848e9c"}}>✓ Tetiklendi</span>}
+    <Ctx.Provider value={store}>
+      <div style={{minHeight:"100vh",background:"#030509",display:"flex",alignItems:"center",justifyContent:"center",fontFamily:"'Segoe UI',system-ui,sans-serif",padding:16}}>
+        <div style={{width:385,background:"#070b14",borderRadius:52,padding:9,boxShadow:`0 0 0 1px #182a3e,0 0 60px ${R.neon}15,0 50px 100px #000d`}}>
+          <div style={{background:R.bg,borderRadius:44,overflow:"hidden",position:"relative"}}>
+            <NotifBar/>
+            {/* Saat */}
+            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"14px 20px 4px",fontSize:11}}>
+              <span style={{fontWeight:800,color:R.text}}>{clock.toLocaleTimeString("tr-TR",{hour:"2-digit",minute:"2-digit"})}</span>
+              <div style={{width:92,height:20,background:"#000",borderRadius:10}}/>
+              <span style={{fontSize:10,color:R.dim2}}>5G 🔋</span>
+            </div>
+            {/* Header */}
+            <div style={{padding:"5px 15px 10px",borderBottom:`1px solid ${R.b}`}}>
+              <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+                <div>
+                  <div style={{fontWeight:900,fontSize:20,background:`linear-gradient(90deg,${R.neon},${R.blue})`,WebkitBackgroundClip:"text",WebkitTextFillColor:"transparent",letterSpacing:.5}}>ATİK ANALİZ</div>
+                  <div style={{fontSize:7,color:R.dim,letterSpacing:2.5}}>VADELİ İŞLEM PLATFORMU</div>
+                </div>
+                <div style={{display:"flex",alignItems:"center",gap:8}}>
+                  <div style={{textAlign:"right"}}>
+                    <div style={{fontSize:8,color:R.dim2}}>BTC/USDT</div>
+                    <div style={{fontSize:12,fontWeight:900,color:R.neon,fontFamily:"monospace"}}>${btc.price>0?btc.price.toLocaleString("en-US",{maximumFractionDigits:0}):"..."}</div>
+                    <div style={{fontSize:8,color:btc.change>=0?R.green:R.red,fontWeight:700}}>{btc.change>=0?"+":""}{btc.change.toFixed(2)}%</div>
+                  </div>
+                  <div style={{display:"flex",flexDirection:"column",alignItems:"center",gap:2}}>
+                    <div style={{width:9,height:9,borderRadius:"50%",background:R.green,opacity:pulse?1:.25,boxShadow:pulse?`0 0 8px ${R.green}`:"none",transition:"all .5s"}}/>
+                    <span style={{fontSize:7,color:R.green}}>CANLI</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+            {/* İçerik */}
+            <div style={{minHeight:555,maxHeight:555,overflowY:"auto",paddingTop:10}}>{pages[tab]}</div>
+            {/* Alt menü */}
+            <div style={{background:R.card,borderTop:`1px solid ${R.b}`,display:"flex"}}>
+              {TABS.map(t=>{
+                const ac=tab===t.id,bd=t.id==="signals"&&badge>0;
+                return(
+                  <button key={t.id} onClick={()=>setTab(t.id)} style={{flex:1,background:"none",border:"none",cursor:"pointer",padding:"9px 0 6px",display:"flex",flexDirection:"column",alignItems:"center",gap:2,position:"relative"}}>
+                    {ac&&<div style={{position:"absolute",top:0,left:"15%",right:"15%",height:2,background:R.neon,borderRadius:"0 0 4px 4px",boxShadow:`0 0 8px ${R.neon}`}}/>}
+                    <div style={{position:"relative"}}><span style={{fontSize:20,filter:ac?"none":"grayscale(1) opacity(.4)",transition:"filter .2s"}}>{t.icon}</span>{bd&&<div style={{position:"absolute",top:-4,right:-6,width:15,height:15,borderRadius:"50%",background:R.red,display:"flex",alignItems:"center",justifyContent:"center",fontSize:8,fontWeight:900,color:"#fff"}}>{badge>9?"9+":badge}</div>}</div>
+                    <span style={{fontSize:9,fontWeight:ac?700:400,color:ac?R.neon:R.dim,transition:"color .2s"}}>{t.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <div style={{background:R.bg,display:"flex",justifyContent:"center",padding:"7px 0 9px"}}><div style={{width:110,height:4,background:R.dim+"30",borderRadius:2}}/></div>
+          </div>
+        </div>
       </div>
-      <button onClick={onDelete} style={{background:"none",border:"none",color:"#f6465d",cursor:"pointer",fontSize:15}}>✕</button>
-    </div>
+      <style>{`*{box-sizing:border-box;margin:0;padding:0;}::-webkit-scrollbar{width:0;height:0;}button{font-family:inherit;}button:active{opacity:.8;transform:scale(.97);}input{font-family:inherit;}@keyframes sdin{from{transform:translateY(-14px);opacity:0}to{transform:translateY(0);opacity:1}}@keyframes spin{to{transform:rotate(360deg);}}`}</style>
+    </Ctx.Provider>
   );
 }
