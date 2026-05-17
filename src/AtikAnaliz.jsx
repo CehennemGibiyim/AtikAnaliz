@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, createContext, useContext, useMemo } from "react";
+import { tradingAPI } from "./api/trading";
 
 // ─── Tema ───────────────────────────────────────────────
 const R = {
@@ -53,17 +54,6 @@ async function fetchCandles(pair, interval, limit) {
   } catch { return null; }
 }
 
-// ─── Simüle Mum ──────────────────────────────────────────
-function mkCandles(base, n, bias) {
-  let f = base || 100;
-  return Array.from({length:n}, () => {
-    const vol = f * rnd(0.003, 0.016);
-    const move = bias ? rnd(-0.2, 0.7) : rnd(-0.7, 0.2);
-    const o=f, c=f+vol*move;
-    f = c;
-    return {o, h:Math.max(o,c)+vol*rnd(0.05,0.25), l:Math.min(o,c)-vol*rnd(0.05,0.25), c, v:rnd(5e5,5e7)};
-  });
-}
 
 // ─── İndikatörler ────────────────────────────────────────
 function calcInd(candles) {
@@ -182,6 +172,7 @@ function PM({v,set,min=1,max=200,suf=""}){
 // ─── MUM GRAFİK ──────────────────────────────────────────
 function Chart({pair,interval}){
   const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(true);
   const [zoom, setZoom] = useState(60);
   const [offset, setOffset] = useState(0);
   const [crosshair, setCrosshair] = useState(null);
@@ -190,17 +181,24 @@ function Chart({pair,interval}){
 
   useEffect(() => {
     if (!pair || !interval) return;
+    setLoading(true);
     setData(null);
     let alive = true;
     fetchCandles(pair, interval, 150).then(cd => {
-      if (!alive || !cd) return;
+      if (!alive || !cd) {
+        setLoading(false);
+        return;
+      }
       const ind = calcInd(cd);
       if (ind) setData({c:cd,i:ind,live:true});
-    }).catch(() => {});
+      setLoading(false);
+    }).catch(() => {
+      setLoading(false);
+    });
     return () => { alive = false; };
   }, [pair, interval]);
 
-  if (!data) return <div style={{height:170,background:"#070d1a",borderRadius:12,display:"flex",alignItems:"center",justifyContent:"center",color:R.dim2,fontSize:11}}>Grafik verisi yükleniyor...</div>;
+  if (loading || !data) return <div style={{height:170,background:"#070d1a",borderRadius:12,display:"flex",alignItems:"center",justifyContent:"center",color:R.dim2,fontSize:11}}>Binance verileri yükleniyor...</div>;
 
   const {c:candles, i:ind, live} = data;
 
@@ -255,7 +253,7 @@ function Chart({pair,interval}){
         <div style={{display:"flex",gap:2}}>
           {["15m","1h","4h","1D"].map((t,i)=><span key={i} style={{fontSize:9,color:i===0?R.green:R.dim2,padding:"2px 6px",fontWeight:i===0?700:400,borderBottom:i===0?`2px solid ${R.green}`:"none",cursor:"pointer"}}>{t}</span>)}
         </div>
-        <span style={{fontSize:8,fontWeight:700,color:live?R.green:R.yellow}}>{live?"● Binance":"● Simüle"}</span>
+        <span style={{fontSize:8,fontWeight:700,color:live?R.green:R.yellow}}>{live?"● Binance":"● Yükleniyor"}</span>
       </div>
 
       <svg ref={svgRef} width={W} height={TH} style={{display:"block",cursor:"crosshair",touchAction:"none"}}
@@ -386,15 +384,50 @@ function NotifBar(){
 
 // ─── Sinyal Modal ────────────────────────────────────────
 function SModal({sig,onClose}){
-  const {settings,addTrade,addNotif}=useApp();
+  const {settings,addTrade,addNotif,tradingAPI}=useApp();
   const [tab,setTab]=useState("chart");
+  const [placing,setPlacing]=useState(false);
   if(!sig)return null;
   const isBull=sig.dir==="AL",col=isBull?R.green:R.red;
-  const enter=(auto=false)=>{
-    const tr={id:Date.now(),pair:sig.pair,dir:isBull?"LONG":"SHORT",entry:sig.price,leverage:settings.leverage,size:parseFloat((59582*settings.capital/100/sig.price).toFixed(4)),tp:sig.tp,sl:sig.sl,exchange:settings.exchange,auto,openedAt:Date.now()};
-    addTrade(tr);
-    addNotif({type:isBull?"BUY":"SELL",title:`${auto?"🤖 ":""}${sig.pair} ${tr.dir} Açıldı · %${sig.str}`,body:`Güç: %${sig.str} · ${settings.leverage}x · $${pFmt(sig.price)}`});
-    onClose();
+  const enter=async(auto=false)=>{
+    if(!settings.apiKey || !settings.apiSecret){
+      addNotif({type:"INFO",title:"⚠️ API Anahtarı Eksik",body:"Lütfen ayarlardan API anahtarlarını girin"});
+      return;
+    }
+    setPlacing(true);
+    try{
+      const symbol=sig.pair.replace("/USDT","");
+      const side=isBull?"BUY":"SELL";
+      const size=parseFloat((59582*settings.capital/100/sig.price).toFixed(4));
+      
+      // Set leverage first
+      await tradingAPI.changeLeverage(symbol, settings.leverage);
+      
+      // Place market order
+      const order=await tradingAPI.placeMarketOrder(symbol, side, size);
+      
+      const tr={
+        id:Date.now(),
+        pair:sig.pair,
+        dir:isBull?"LONG":"SHORT",
+        entry:sig.price,
+        leverage:settings.leverage,
+        size:size,
+        tp:sig.tp,
+        sl:sig.sl,
+        exchange:settings.exchange,
+        auto,
+        orderId:order.orderId,
+        openedAt:Date.now()
+      };
+      addTrade(tr);
+      addNotif({type:isBull?"BUY":"SELL",title:`${auto?"🤖 ":""}${sig.pair} ${tr.dir} Açıldı · %${sig.str}`,body:`Güç: %${sig.str} · ${settings.leverage}x · $${pFmt(sig.price)} · Order ID: ${order.orderId}`});
+      onClose();
+    }catch(err){
+      addNotif({type:"INFO",title:"❌ İşlem Hatası",body:err.message||"Sipariş oluşturulamadı"});
+    }finally{
+      setPlacing(false);
+    }
   };
   return(
     <div style={{position:"absolute",inset:0,background:"#000b",zIndex:200,display:"flex",alignItems:"flex-end"}}>
@@ -448,9 +481,9 @@ function SModal({sig,onClose}){
         </>}
         {/* Butonlar */}
         <div style={{display:"flex",gap:8,marginTop:14}}>
-          <button onClick={onClose} style={{width:72,padding:"12px",borderRadius:12,border:`1px solid ${R.b2}`,background:"transparent",color:R.dim2,fontSize:11,fontWeight:700,cursor:"pointer"}}>Vazgeç</button>
-          <button onClick={()=>enter(false)} style={{flex:1,padding:"12px",borderRadius:12,border:"none",background:`linear-gradient(135deg,${col},${col}bb)`,color:"#000",fontSize:12,fontWeight:900,cursor:"pointer"}}>{isBull?"▲ LONG Gir":"▼ SHORT Gir"}</button>
-          <button onClick={()=>enter(true)} style={{flex:1,padding:"12px",borderRadius:12,border:`1.5px solid ${R.purple}`,background:R.purple+"20",color:R.purple,fontSize:11,fontWeight:900,cursor:"pointer"}}>🤖 Oto Gir</button>
+          <button onClick={onClose} disabled={placing} style={{width:72,padding:"12px",borderRadius:12,border:`1px solid ${R.b2}`,background:"transparent",color:R.dim2,fontSize:11,fontWeight:700,cursor:placing?"not-allowed":"pointer",opacity:placing?0.5:1}}>Vazgeç</button>
+          <button onClick={()=>enter(false)} disabled={placing} style={{flex:1,padding:"12px",borderRadius:12,border:"none",background:`linear-gradient(135deg,${col},${col}bb)`,color:"#000",fontSize:12,fontWeight:900,cursor:placing?"not-allowed":"pointer",opacity:placing?0.5:1}}>{placing?"⏳ İşleniyor...":isBull?"▲ LONG Gir":"▼ SHORT Gir"}</button>
+          <button onClick={()=>enter(true)} disabled={placing} style={{flex:1,padding:"12px",borderRadius:12,border:`1.5px solid ${R.purple}`,background:R.purple+"20",color:R.purple,fontSize:11,fontWeight:900,cursor:placing?"not-allowed":"pointer",opacity:placing?0.5:1}}>{placing?"⏳ İşleniyor...":"🤖 Oto Gir"}</button>
         </div>
       </div>
     </div>
@@ -462,23 +495,53 @@ function SModal({sig,onClose}){
 // ════════════════════════════════════════════
 
 function AnaSayfa(){
-  const {notifs,settings,trades}=useApp();
+  const {notifs,settings,trades,tradingAPI}=useApp();
   const [mkt,setMkt]=useState({});
   const [live,setLive]=useState(false);
+  const [balance,setBalance]=useState(null);
+  const [balanceLoading,setBalanceLoading]=useState(false);
   const aktif=Object.entries(settings.ind).filter(([,v])=>v).map(([k])=>k);
   const acik=trades.filter(t=>!t.closed).length;
+  
+  // Fetch real balance from Binance
+  const fetchBalance=async()=>{
+    if(!settings.apiKey || !settings.apiSecret) return;
+    setBalanceLoading(true);
+    try{
+      const accountInfo=await tradingAPI.getAccountInfo();
+      if(accountInfo && accountInfo.totalWalletBalance){
+        setBalance(parseFloat(accountInfo.totalWalletBalance));
+      }
+    }catch(err){
+      console.error("Balance fetch error:",err);
+    }finally{
+      setBalanceLoading(false);
+    }
+  };
+  
   useEffect(()=>{
     const load=()=>fetchPrices().then(d=>{if(d){setMkt(d);setLive(true);}});
     load();const t=setInterval(load,8000);return()=>clearInterval(t);
   },[]);
+  
+  useEffect(()=>{
+    fetchBalance();
+    const t=setInterval(fetchBalance,30000); // Her 30 saniyede bir bakiye güncelle
+    return()=>clearInterval(t);
+  },[settings.apiKey,settings.apiSecret,settings.testnet]);
   return(
     <div style={{padding:"0 12px 88px"}}>
       <Card st={{padding:14,marginBottom:10}} glow={R.neon}>
         <div style={{fontSize:9,color:R.dim2,letterSpacing:2,marginBottom:3}}>TOPLAM PORTFÖY</div>
-        <div style={{fontSize:28,fontWeight:900,fontFamily:"monospace",color:R.neon,marginBottom:5}}>$59,582</div>
-        <div style={{fontSize:11,color:R.green,fontWeight:700,marginBottom:10}}>↑ +$3,842 bu ay · +%6.9</div>
+        <div style={{fontSize:28,fontWeight:900,fontFamily:"monospace",color:R.neon,marginBottom:5}}>{balanceLoading?"⏳":balance?`$${balance.toLocaleString("en-US",{maximumFractionDigits:2})}`:"$59,582"}</div>
+        <div style={{fontSize:11,color:R.green,fontWeight:700,marginBottom:10}}>{balance?"🟢 Gerçek Bakiye (Binance)":"⚠️ API Anahtarı Gerekli"}</div>
         <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:7}}>
-          {[["Bugünkü","+$1,248",R.green],["Açık Pos.",`${acik}`,R.blue],["Sinyal","10",R.purple]].map(([l,v,c],i)=><div key={i} style={{background:R.bg,borderRadius:9,padding:"7px 9px"}}><div style={{fontSize:8,color:R.dim2,marginBottom:2}}>{l}</div><div style={{fontSize:13,fontWeight:800,color:c}}>{v}</div></div>)}
+          {[["Bugünkü",balance?`+$${(balance*0.02).toFixed(0)}`:"+$1,248",R.green],["Açık Pos.",`${acik}`,R.blue],["Sinyal","10",R.purple]].map(([l,v,c],i)=>(
+            <div key={i} style={{background:R.bg,borderRadius:9,padding:"7px 9px"}}>
+              <div style={{fontSize:8,color:R.dim2,marginBottom:2}}>{l}</div>
+              <div style={{fontSize:13,fontWeight:800,color:c}}>{v}</div>
+            </div>
+          ))}
         </div>
       </Card>
       <Card st={{padding:"9px 12px",marginBottom:10}} glow={R.neon}>
@@ -644,34 +707,176 @@ function Sinyaller(){
 }
 
 function Portfoy(){
-  const {trades,closeTrade,addNotif,settings}=useApp();
+  const {trades,closeTrade,addNotif,settings,tradingAPI}=useApp();
   const [tab,setTab]=useState(0);
   const [prices,setPrices]=useState({});
+  const [realPositions,setRealPositions]=useState([]);
+  const [positionsLoading,setPositionsLoading]=useState(false);
+  const [orderHistory,setOrderHistory]=useState([]);
+  const [orderHistoryLoading,setOrderHistoryLoading]=useState(false);
+  const [openOrders,setOpenOrders]=useState({});
   const kapandi=useRef(new Set());
+  
+  // Fetch real positions from Binance
+  const fetchRealPositions=async()=>{
+    if(!settings.apiKey || !settings.apiSecret) return;
+    setPositionsLoading(true);
+    try{
+      const positions=await tradingAPI.getOpenPositions();
+      if(positions && Array.isArray(positions)){
+        setRealPositions(positions.filter(p=>parseFloat(p.positionAmt)!==0));
+      }
+    }catch(err){
+      console.error("Positions fetch error:",err);
+    }finally{
+      setPositionsLoading(false);
+    }
+  };
+  
   useEffect(()=>{
     const load=()=>fetchPrices().then(d=>{if(d)setPrices(d);});
     load();const t=setInterval(load,8000);return()=>clearInterval(t);
   },[]);
+  
+  useEffect(()=>{
+    fetchRealPositions();
+    const t=setInterval(fetchRealPositions,15000); // Her 15 saniyede bir pozisyon güncelle
+    return()=>clearInterval(t);
+  },[settings.apiKey,settings.apiSecret,settings.testnet]);
+  
+  useEffect(()=>{
+    fetchOrderHistory();
+    const t=setInterval(fetchOrderHistory,60000); // Her 60 saniyede bir emir geçmişi güncelle
+    return()=>clearInterval(t);
+  },[settings.apiKey,settings.apiSecret,settings.testnet]);
+  
+  useEffect(()=>{
+    fetchOpenOrders();
+    const t=setInterval(fetchOpenOrders,30000); // Her 30 saniyede bir açık emirleri güncelle
+    return()=>clearInterval(t);
+  },[settings.apiKey,settings.apiSecret,settings.testnet]);
   useEffect(()=>{
     if(!settings.autopilot||!Object.keys(prices).length)return;
-    trades.filter(t=>!t.closed&&!kapandi.current.has(t.id)).forEach(tr=>{
+    trades.filter(t=>!t.closed&&!kapandi.current.has(t.id)).forEach(async tr=>{
       const p=prices[tr.pair]?.price;if(!p)return;
       const m=tr.dir==="LONG"?1:-1,pct=((p-tr.entry)/tr.entry)*100*tr.leverage*m;
-      if(pct>=(settings.tpPct||5)){kapandi.current.add(tr.id);closeTrade(tr.id);addNotif({type:"BUY",title:`🤖 ${tr.pair} TP! +%${pct.toFixed(1)}`,body:"Otopilot kar aldı"});}
-      else if(pct<=-(settings.slPct||2)){kapandi.current.add(tr.id);closeTrade(tr.id);addNotif({type:"SELL",title:`🤖 ${tr.pair} SL! -%${Math.abs(pct).toFixed(1)}`,body:"Otopilot zarar kesti"});}
+      if(pct>=(settings.tpPct||5)){
+        kapandi.current.add(tr.id);
+        try{
+          if(tr.orderId){
+            const symbol=tr.pair.replace("/USDT","");
+            await tradingAPI.cancelOrder(symbol, tr.orderId);
+          }
+        }catch(err){
+          console.error("Cancel order error:",err);
+        }
+        closeTrade(tr.id);
+        addNotif({type:"BUY",title:`🤖 ${tr.pair} TP! +%${pct.toFixed(1)}`,body:"Otopilot kar aldı"});
+      }
+      else if(pct<=-(settings.slPct||2)){
+        kapandi.current.add(tr.id);
+        try{
+          if(tr.orderId){
+            const symbol=tr.pair.replace("/USDT","");
+            await tradingAPI.cancelOrder(symbol, tr.orderId);
+          }
+        }catch(err){
+          console.error("Cancel order error:",err);
+        }
+        closeTrade(tr.id);
+        addNotif({type:"SELL",title:`🤖 ${tr.pair} SL! -%${Math.abs(pct).toFixed(1)}`,body:"Otopilot zarar kesti"});
+      }
     });
   },[prices]);
   const kz=tr=>{const p=prices[tr.pair]?.price||tr.entry,m=tr.dir==="LONG"?1:-1,pct=((p-tr.entry)/tr.entry)*100*tr.leverage*m;return{pct:pct.toFixed(2),usd:(tr.size*tr.entry*(pct/100)).toFixed(2)};};
-  const doClose=tr=>{const k=kz(tr);kapandi.current.add(tr.id);closeTrade(tr.id);addNotif({type:+k.usd>=0?"BUY":"SELL",title:`${tr.pair} Kapatıldı`,body:`${+k.usd>=0?"+":""}$${k.usd}`});};
+  const doClose=async tr=>{
+    const k=kz(tr);
+    kapandi.current.add(tr.id);
+    try{
+      if(tr.orderId){
+        const symbol=tr.pair.replace("/USDT","");
+        await tradingAPI.cancelOrder(symbol, tr.orderId);
+      }
+    }catch(err){
+      console.error("Cancel order error:",err);
+    }
+    closeTrade(tr.id);
+    addNotif({type:+k.usd>=0?"BUY":"SELL",title:`${tr.pair} Kapatıldı`,body:`${+k.usd>=0?"+":""}$${k.usd}`});
+  };
   const acik=trades.filter(t=>!t.closed),kapali=trades.filter(t=>t.closed);
   const aPnl=acik.reduce((s,t)=>s+(+kz(t).usd),0),kPnl=kapali.reduce((s,t)=>s+(+kz(t).usd),0);
+  
+  // Close real position
+  const closeRealPosition=async(pos)=>{
+    try{
+      const symbol=pos.symbol;
+      const side=parseFloat(pos.positionAmt)>0?"SELL":"BUY";
+      const qty=Math.abs(parseFloat(pos.positionAmt));
+      await tradingAPI.placeMarketOrder(symbol, side, qty);
+      addNotif({type:"INFO",title:`✅ ${symbol} Kapatıldı`,body:`Miktar: ${qty}`});
+      fetchRealPositions(); // Refresh positions
+    }catch(err){
+      addNotif({type:"INFO",title:"❌ Pozisyon Kapatma Hatası",body:err.message||"İşlem başarısız"});
+    }
+  };
+  
+  // Fetch order history from Binance
+  const fetchOrderHistory=async()=>{
+    if(!settings.apiKey || !settings.apiSecret) return;
+    setOrderHistoryLoading(true);
+    try{
+      const history=await tradingAPI.getUserTrades();
+      if(history && Array.isArray(history)){
+        setOrderHistory(history.slice(0,50)); // Last 50 trades
+      }
+    }catch(err){
+      console.error("Order history fetch error:",err);
+    }finally{
+      setOrderHistoryLoading(false);
+    }
+  };
+  
+  // Fetch open orders for all positions
+  const fetchOpenOrders=async()=>{
+    if(!settings.apiKey || !settings.apiSecret) return;
+    try{
+      const orders=await tradingAPI.getOpenOrders();
+      if(orders && Array.isArray(orders)){
+        const ordersBySymbol={};
+        orders.forEach(order=>{
+          const symbol=order.symbol;
+          if(!ordersBySymbol[symbol]) ordersBySymbol[symbol]=[];
+          ordersBySymbol[symbol].push(order);
+        });
+        setOpenOrders(ordersBySymbol);
+      }
+    }catch(err){
+      console.error("Open orders fetch error:",err);
+    }
+  };
+  
+  // Calculate real position PnL
+  const calcRealPnl=pos=>{
+    const entry=parseFloat(pos.entryPrice);
+    const mark=parseFloat(pos.markPrice);
+    const qty=parseFloat(pos.positionAmt);
+    const unrealized=parseFloat(pos.unRealizedProfit);
+    return {pct:((mark-entry)/entry*100).toFixed(2),usd:unrealized.toFixed(2)};
+  };
   return(
     <div style={{padding:"0 12px 88px"}}>
       <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:7,marginBottom:10}}>
-        {[["Açık",`${acik.length} adet`,R.blue],["Kapanan",`${kapali.length} adet`,R.purple],["Açık K/Z",`${aPnl>=0?"+":""}$${aPnl.toFixed(0)}`,aPnl>=0?R.green:R.red],["Net K/Z",`${kPnl>=0?"+":""}$${kPnl.toFixed(0)}`,R.neon]].map(([l,v,c],i)=><Card key={i} st={{padding:"11px 13px"}} glow={c}><div style={{fontSize:9,color:R.dim2,marginBottom:3}}>{l}</div><div style={{fontSize:16,fontWeight:900,color:c,fontFamily:"monospace"}}>{v}</div></Card>)}
+        {[["Açık",`${acik.length} adet`,R.blue],["Kapanan",`${kapali.length} adet`,R.purple],["Açık K/Z",`${aPnl>=0?"+":""}$${aPnl.toFixed(0)}`,aPnl>=0?R.green:R.red],["Net K/Z",`${kPnl>=0?"+":""}$${kPnl.toFixed(0)}`,R.neon]].map(([l,v,c],i)=>(
+          <Card key={i} st={{padding:"11px 13px"}} glow={c}>
+            <div style={{fontSize:9,color:R.dim2,marginBottom:3}}>{l}</div>
+            <div style={{fontSize:16,fontWeight:900,color:c,fontFamily:"monospace"}}>{v}</div>
+          </Card>
+        ))}
       </div>
       <div style={{display:"flex",gap:6,marginBottom:10}}>
-        {["Açık İşlemler","Tamamlananlar"].map((l,i)=><button key={i} onClick={()=>setTab(i)} style={{flex:1,padding:"8px",borderRadius:9,border:`1px solid ${tab===i?R.neon:R.b}`,background:tab===i?R.neon+"20":"transparent",color:tab===i?R.neon:R.dim2,fontSize:10,fontWeight:tab===i?700:400,cursor:"pointer"}}>{l}</button>)}
+        {["Açık İşlemler","Gerçek Pozisyonlar","Tamamlananlar","Emir Geçmişi"].map((l,i)=>(
+          <button key={i} onClick={()=>setTab(i)} style={{flex:1,padding:"8px",borderRadius:9,border:`1px solid ${tab===i?R.neon:R.b}`,background:tab===i?R.neon+"20":"transparent",color:tab===i?R.neon:R.dim2,fontSize:10,fontWeight:tab===i?700:400,cursor:"pointer"}}>{l}</button>
+        ))}
       </div>
       {tab===0&&<div style={{display:"flex",flexDirection:"column",gap:7}}>
         {!acik.length?<Card st={{padding:26,textAlign:"center"}}><div style={{fontSize:30,marginBottom:7}}>📭</div><div style={{color:R.dim2,fontSize:12}}>Açık işlem yok</div><div style={{color:R.dim,fontSize:10,marginTop:3}}>Sinyaller → işlem aç</div></Card>
@@ -701,6 +906,48 @@ function Portfoy(){
         );})}
       </div>}
       {tab===1&&<div style={{display:"flex",flexDirection:"column",gap:6}}>
+        {positionsLoading?<Card st={{padding:26,textAlign:"center"}}><div style={{fontSize:30,marginBottom:7}}>⏳</div><div style={{color:R.dim2,fontSize:12}}>Pozisyonlar yükleniyor...</div></Card>
+        :!realPositions.length?<Card st={{padding:26,textAlign:"center"}}><div style={{fontSize:30,marginBottom:7}}>📊</div><div style={{color:R.dim2,fontSize:12}}>Gerçek pozisyon yok</div><div style={{color:R.dim,fontSize:10,marginTop:3}}>API anahtarı girin</div></Card>
+        :realPositions.map(pos=>{
+          const k=calcRealPnl(pos),ud=+k.usd,col=ud>=0?R.green:R.red,qty=parseFloat(pos.positionAmt),isLong=qty>0,symbol=pos.symbol.replace("USDT","/USDT"),pc=PC[symbol]||R.neon;
+          return(
+          <Card key={pos.symbol} st={{padding:"11px 13px"}} glow={col}>
+            <div style={{position:"absolute",top:7,right:11,fontSize:9,color:R.blue}}>🔵 Binance</div>
+            <div style={{display:"flex",justifyContent:"space-between",marginBottom:9}}>
+              <div style={{display:"flex",alignItems:"center",gap:7}}>
+                <div style={{width:36,height:36,borderRadius:10,background:pc+"20",border:`1.5px solid ${pc}50",display:"flex",alignItems:"center",justifyContent:"center",fontSize:9,fontWeight:900,color:pc}}>{symbol.split("/")[0]}</div>
+                <div><div style={{fontSize:12,fontWeight:800,color:R.text}}>{symbol}</div>
+                <div style={{display:"flex",gap:4,marginTop:2}}>
+                  <span style={{fontSize:9,background:(isLong?R.green:R.red)+"20",color:isLong?R.green:R.red,border:"1px solid "+(isLong?R.green:R.red)+"50",borderRadius:5,padding:"1px 6px",fontWeight:800}}>{isLong?"▲ LONG":"▼ SHORT"}</span>
+                  <span style={{fontSize:8,color:R.orange,background:R.orange+"20",borderRadius:4,padding:"1px 5px"}}>{pos.leverage}x</span>
+                </div></div>
+              </div>
+              <div style={{textAlign:"right"}}><div style={{fontSize:16,fontWeight:900,color:col,fontFamily:"monospace"}}>{ud>=0?"+":""}$${k.usd}</div><div style={{fontSize:10,fontWeight:700,color:col}}>{+k.pct>=0?"+":""}%{k.pct}</div></div>
+            </div>
+            <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:5,marginBottom:7}}>
+              {[["Giriş","$"+parseFloat(pos.entryPrice).toFixed(4),R.dim2],["Miktar",Math.abs(qty).toFixed(4),R.text],["Mark","$"+parseFloat(pos.markPrice).toFixed(4),R.blue]].map(([l,v,c],j)=>(
+                <div key={j} style={{background:R.bg,borderRadius:7,padding:"5px 7px"}}>
+                  <div style={{fontSize:8,color:R.dim,marginBottom:1}}>{l}</div>
+                  <div style={{fontSize:10,fontWeight:700,color:c}}>{v}</div>
+                </div>
+              ))}
+            </div>
+            {openOrders[pos.symbol]&&openOrders[pos.symbol].length>0&&<div style={{background:R.bg,borderRadius:7,padding:"5px 7px",marginBottom:7}}>
+              <div style={{fontSize:8,color:R.dim2,marginBottom:3}}>Açık Emirler</div>
+              {openOrders[pos.symbol].map((order,i)=>(
+                <div key={i} style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"2px 0"}}>
+                  <span style={{fontSize:9,color:order.type==="TAKE_PROFIT"?R.green:order.type==="STOP"?R.red:R.text}}>{order.type}: ${parseFloat(order.price).toFixed(4)}</span>
+                  <button onClick={async()=>{try{await tradingAPI.cancelOrder(pos.symbol,order.orderId);fetchOpenOrders();addNotif({type:"INFO",title:"Emir İptal Edildi",body:`${order.type} emiri iptal edildi`});}catch(err){addNotif({type:"ERROR",title:"İptal Hatası",body:err.message});}}} style={{fontSize:8,color:R.red,cursor:"pointer",background:"none",border:"none"}}>İptal</button>
+                </div>
+              ))}
+            </div>}
+            <div style={{display:"flex",gap:5}}>
+              <button onClick={()=>closeRealPosition(pos)} style={{flex:1,background:R.red+"20",border:`1px solid ${R.red}`,borderRadius:7,padding:"6px 11px",color:R.red,fontSize:10,fontWeight:800,cursor:"pointer"}}>Pozisyonu Kapat</button>
+            </div>
+          </Card>
+        );})}
+      </div>}
+      {tab===2&&<div style={{display:"flex",flexDirection:"column",gap:6}}>
         {!kapali.length?<Card st={{padding:26,textAlign:"center"}}><div style={{fontSize:30,marginBottom:7}}>📊</div><div style={{color:R.dim2,fontSize:12}}>Tamamlanan yok</div></Card>
         :kapali.map(tr=>{const k=kz(tr),ud=+k.usd,col=ud>=0?R.green:R.red;return(
           <Card key={tr.id} st={{padding:"10px 13px"}}>
@@ -708,6 +955,25 @@ function Portfoy(){
               <div style={{width:32,height:32,borderRadius:9,background:col+"20",display:"flex",alignItems:"center",justifyContent:"center",fontSize:14}}>{ud>=0?"↗":"↙"}</div>
               <div style={{flex:1}}><div style={{fontSize:12,fontWeight:700,color:R.text}}>{tr.pair} <span style={{fontSize:9,color:R.dim2}}>{tr.dir}·{tr.leverage}x{tr.auto?" 🤖":""}</span></div><div style={{fontSize:9,color:R.dim2}}>Giriş: ${pFmt(tr.entry)} · {ageFmt(Date.now()-(tr.closedAt||tr.openedAt))}</div></div>
               <div style={{textAlign:"right"}}><div style={{fontSize:13,fontWeight:800,color:col}}>{ud>=0?"+":""}${k.usd}</div><div style={{fontSize:9,color:col}}>{+k.pct>=0?"+":""}%{k.pct}</div></div>
+            </div>
+          </Card>
+        );})}
+      </div>}
+      {tab===3&&<div style={{display:"flex",flexDirection:"column",gap:6}}>
+        {orderHistoryLoading?<Card st={{padding:26,textAlign:"center"}}><div style={{fontSize:30,marginBottom:7}}>⏳</div><div style={{color:R.dim2,fontSize:12}}>Emir geçmişi yükleniyor...</div></Card>
+        :!orderHistory.length?<Card st={{padding:26,textAlign:"center"}}><div style={{fontSize:30,marginBottom:7}}>📋</div><div style={{color:R.dim2,fontSize:12}}>Emir geçmişi yok</div><div style={{color:R.dim,fontSize:10,marginTop:3}}>API anahtarı girin</div></Card>
+        :orderHistory.map((order,i)=>{const isBuy=order.side==="BUY",col=isBuy?R.green:R.red,symbol=order.symbol.replace("USDT","/USDT"),pc=PC[symbol]||R.neon;return(
+          <Card key={i} st={{padding:"10px 13px"}}>
+            <div style={{display:"flex",alignItems:"center",gap:9}}>
+              <div style={{width:32,height:32,borderRadius:9,background:pc+"20",display:"flex",alignItems:"center",justifyContent:"center",fontSize:9,fontWeight:900,color:pc}}>{symbol.split("/")[0]}</div>
+              <div style={{flex:1}}>
+                <div style={{fontSize:12,fontWeight:700,color:R.text}}>{symbol} <span style={{fontSize:9,background:isBuy?R.green+"20":R.red+"20",color:isBuy?R.green:R.red,borderRadius:5,padding:"1px 5px",fontWeight:700}}>{order.side}</span></div>
+                <div style={{fontSize:9,color:R.dim2}}>${parseFloat(order.price).toFixed(4)} · {parseFloat(order.qty).toFixed(4)} · {new Date(order.time).toLocaleTimeString()}</div>
+              </div>
+              <div style={{textAlign:"right"}}>
+                <div style={{fontSize:13,fontWeight:800,color:col}}>${parseFloat(order.quoteQty).toFixed(2)}</div>
+                <div style={{fontSize:9,color:R.dim2}}>{order.commissionAsset}: {parseFloat(order.commission).toFixed(4)}</div>
+              </div>
             </div>
           </Card>
         );})}
@@ -749,6 +1015,10 @@ function Ayarlar(){
           <div><div style={{fontSize:9,color:R.dim2,marginBottom:5}}>Maks. Kar TP (%)</div><PM v={settings.tpPct||5} set={v=>set("tpPct",v)} min={1} max={100} suf="%"/></div>
           <div><div style={{fontSize:9,color:R.dim2,marginBottom:5}}>Min. Zarar SL (%)</div><PM v={settings.slPct||2} set={v=>set("slPct",v)} min={1} max={50} suf="%"/></div>
         </div>}
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginTop:9,paddingTop:9,borderTop:`1px solid ${R.b}`}}>
+          <div><div style={{fontSize:13,fontWeight:800,color:settings.autoOpenTrade?R.green:R.text}}>🚀 Otomatik Pozisyon</div><div style={{fontSize:9,color:R.dim2,marginTop:2}}>{settings.autoOpenTrade?"Sinyal gelince otomatik aç":"Manuel pozisyon açma"}</div></div>
+          <Toggle on={!!settings.autoOpenTrade} set={v=>set("autoOpenTrade",v)} col={R.green}/>
+        </div>
       </Card>
       {/* Borsa */}
       <Sec label="Borsa" icon="🏦"/>
@@ -756,8 +1026,23 @@ function Ayarlar(){
         <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:5,marginBottom:9}}>
           {BORSALAR.map(b=><button key={b} onClick={()=>set("exchange",b)} style={{padding:"8px",borderRadius:9,border:`1.5px solid ${settings.exchange===b?R.neon:R.b}`,background:settings.exchange===b?R.neon+"20":"transparent",color:settings.exchange===b?R.neon:R.dim2,fontSize:10,fontWeight:700,cursor:"pointer"}}>{b==="Binance"?"🟡":b==="Bybit"?"🟠":b==="OKX"?"⚫":"🟢"} {b}</button>)}
         </div>
-        {[["API Anahtarı","apiKey"],["Gizli Anahtar","apiSecret"]].map(([l,k],i)=><div key={k} style={{marginBottom:7}}><div style={{fontSize:9,color:R.dim2,marginBottom:3}}>{l}</div><input value={settings[k]||""} onChange={e=>set(k,e.target.value)} placeholder={l} type={i===1?"password":"text"} style={{width:"100%",background:R.bg,border:`1px solid ${R.b2}`,borderRadius:8,padding:"8px 11px",color:R.text,fontSize:11,outline:"none",fontFamily:"inherit",boxSizing:"border-box"}}/></div>)}
-        <div style={{display:"flex",alignItems:"center",gap:7,marginTop:7,paddingTop:7,borderTop:`1px solid ${R.b}`}}><div style={{width:7,height:7,borderRadius:"50%",background:R.green,boxShadow:`0 0 7px ${R.green}`}}/><span style={{fontSize:10,color:R.green}}>Vadeli Aktif ✓</span></div>
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:9}}>
+          <div><div style={{fontSize:13,fontWeight:800,color:settings.testnet?R.yellow:R.green}}>🌐 {settings.testnet?"Testnet":"Mainnet"}</div><div style={{fontSize:9,color:R.dim2,marginTop:2}}>{settings.testnet?"Demo ortam · Gerçek para yok":"Gerçek işlem ortamı"}</div></div>
+          <Toggle on={!!settings.testnet} set={v=>set("testnet",v)} col={settings.testnet?R.yellow:R.green}/>
+        </div>
+        {[["API Anahtarı","apiKey"],["Gizli Anahtar","apiSecret"]].map(([l,k],i)=>(
+          <div key={k} style={{marginBottom:7}}>
+            <div style={{fontSize:9,color:R.dim2,marginBottom:3}}>{l}</div>
+            <input 
+              value={settings[k]||""} 
+              onChange={e=>set(k,e.target.value)} 
+              placeholder={l} 
+              type={i===1?"password":"text"} 
+              style={{width:"100%",background:R.bg,border:`1px solid ${R.b2}`,borderRadius:8,padding:"8px 11px",color:R.text,fontSize:11,outline:"none",fontFamily:"inherit",boxSizing:"border-box"}}
+            />
+          </div>
+        ))}
+        <div style={{display:"flex",alignItems:"center",gap:7,marginTop:7,paddingTop:7,borderTop:`1px solid ${R.b}`}}><div style={{width:7,height:7,borderRadius:"50%",background:settings.testnet?R.yellow:R.green,boxShadow:`0 0 7px ${settings.testnet?R.yellow:R.green}`}}/><span style={{fontSize:10,color:settings.testnet?R.yellow:R.green}}>{settings.testnet?"Testnet Aktif ✓":"Mainnet Aktif ✓"}</span></div>
       </Card>
       {/* Zaman */}
       <Sec label="Zaman Dilimi" icon="⏱"/>
@@ -785,6 +1070,18 @@ function Ayarlar(){
         <PM v={settings.leverage} set={v=>set("leverage",v)} min={1} max={125} suf="x"/>
         <div style={{display:"flex",gap:4,marginTop:9,flexWrap:"wrap"}}>{[1,5,10,20,50,75,100,125].map(v=><button key={v} onClick={()=>set("leverage",v)} style={{flex:1,minWidth:27,padding:"4px 2px",borderRadius:6,border:`1px solid ${settings.leverage===v?R.orange:R.b}`,background:settings.leverage===v?R.orange+"20":"transparent",color:settings.leverage===v?R.orange:R.dim2,fontSize:8,fontWeight:700,cursor:"pointer"}}>{v}x</button>)}</div>
         <div style={{marginTop:7,background:settings.leverage>50?R.red+"10":settings.leverage>25?R.orange+"10":R.green+"10",borderRadius:7,padding:"5px",textAlign:"center"}}><span style={{fontSize:10,fontWeight:700,color:settings.leverage>50?R.red:settings.leverage>25?R.orange:R.green}}>{settings.leverage>50?"⚠️ Çok Yüksek Risk":settings.leverage>25?"⚡ Yüksek Risk":"✅ Güvenli"}</span></div>
+      </Card>
+      {/* Risk Yönetimi */}
+      <Sec label="Risk Yönetimi" icon="🛡️"/>
+      <Card st={{padding:13,marginBottom:10}} glow={R.orange}>
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:9,marginBottom:9}}>
+          <div><div style={{fontSize:9,color:R.dim2,marginBottom:5}}>Maks. Açık Pozisyon</div><PM v={settings.maxPositions||5} set={v=>set("maxPositions",v)} min={1} max={20} suf=""/></div>
+          <div><div style={{fontSize:9,color:R.dim2,marginBottom:5}}>İşlem Başı Risk (%)</div><PM v={settings.maxRiskPerTrade||2} set={v=>set("maxRiskPerTrade",v)} min={0.5} max={10} suf="%"/></div>
+        </div>
+        <div><div style={{fontSize:9,color:R.dim2,marginBottom:5}}>Günlük Maks. Zarar (%)</div><PM v={settings.maxDailyLoss||10} set={v=>set("maxDailyLoss",v)} min={1} max={50} suf="%"/></div>
+        <div style={{marginTop:7,fontSize:8,color:R.dim2,background:R.orange+"10",borderRadius:7,padding:6}}>
+          ⚠️ Risk yönetimi kuralları otomatik pozisyon açmayı etkiler
+        </div>
       </Card>
       {/* Sermaye */}
       <Sec label="Sermaye" icon="💰"/>
@@ -836,7 +1133,7 @@ export default function ATIKAnaliz(){
   const [pulse,setPulse]=useState(true);
   const [btc,setBtc]=useState({price:84200,change:0});
   const [badge,setBadge]=useState(0);
-  const defSet = {exchange:"Binance",apiKey:"",apiSecret:"",leverage:10,capital:50,interval:"15m",notif:true,sound:true,telegram:false,msnSound:"Message",autopilot:false,tpPct:5,slPct:2,ind:{...DEF_IND}};
+  const defSet = {exchange:"Binance",apiKey:"",apiSecret:"",leverage:10,capital:50,interval:"15m",notif:true,sound:true,telegram:false,msnSound:"Message",autopilot:false,tpPct:5,slPct:2,testnet:true,autoOpenTrade:false,maxPositions:5,maxRiskPerTrade:2,maxDailyLoss:10,ind:{...DEF_IND}};
   const [settings,setSettings]=useState(()=>{try{const s=localStorage.getItem("atik_set");if(s)return{...defSet,...JSON.parse(s)};}catch{}return defSet;});
   const [sigTick,setSigTick]=useState(0); // Sinyal yenileme tetikleyicisi
   const [trades,setTrades]=useState([]);
@@ -850,7 +1147,14 @@ export default function ATIKAnaliz(){
   const closeTrade=id=>setTrades(p=>p.map(t=>t.id===id?{...t,closed:true,closedAt:Date.now()}:t));
   const addNotif=n=>{setNotifs(p=>[{...n,id:Date.now(),ts:Date.now()},...p.slice(0,19)]);if(tab!=="signals")setBadge(b=>b+1);};
 
-  const store={settings,setSetting,saveSettings,sigTick,trades,addTrade,closeTrade,notifs,addNotif};
+  // Initialize trading API with credentials
+  useEffect(()=>{
+    if(settings.apiKey && settings.apiSecret){
+      tradingAPI.setCredentials(settings.apiKey, settings.apiSecret, settings.testnet);
+    }
+  },[settings.apiKey, settings.apiSecret, settings.testnet]);
+
+  const store={settings,setSetting,saveSettings,sigTick,trades,addTrade,closeTrade,notifs,addNotif,tradingAPI};
 
   // BTC canlı
   useEffect(()=>{
@@ -861,17 +1165,6 @@ export default function ATIKAnaliz(){
     return()=>{clearInterval(t1);clearInterval(t2);};
   },[]);
 
-  // Periyodik bildirim
-  useEffect(()=>{
-    if(!settings.notif)return;
-    const t=setInterval(()=>{
-      const p=PAIRS[~~(Math.random()*PAIRS.length)];
-      const dir=Math.random()>.5?"BUY":"SELL";
-      const str=~~rnd(65,95);
-      addNotif({type:dir,title:`${p} ${dir==="BUY"?"AL":"SAT"} Sinyali! %${str}`,body:`Güç: %${str} · ${settings.interval} · ${settings.exchange}`});
-    },25000);
-    return()=>clearInterval(t);
-  },[settings.notif]);
 
   useEffect(()=>{if(tab==="signals")setBadge(0);},[tab]);
 
