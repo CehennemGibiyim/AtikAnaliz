@@ -244,6 +244,74 @@ class TradingAPI {
     }
   }
 
+  // Get user trades (order history)
+  async getUserTrades(symbol = '', limit = 100) {
+    try {
+      const timestamp = Date.now();
+      const queryString = symbol ? 
+        `symbol=${symbol}USDT&limit=${limit}&timestamp=${timestamp}` :
+        `limit=${limit}&timestamp=${timestamp}`;
+      const signature = await this.generateSignature(queryString);
+      
+      const baseUrl = this.testnet ? 
+        'https://testnet.binancefuture.com' : 
+        'https://fapi.binance.com';
+      
+      const response = await fetchWithProxy(
+        `${baseUrl}/fapi/v1/userTrades?${queryString}&signature=${signature}`,
+        {
+          headers: {
+            'X-MBX-APIKEY': this.apiKey,
+            'Content-Type': 'application/json'
+          }
+        }
+      );
+      
+      if (!response.ok) {
+        throw new Error(`User Trades Error: ${response.status}`);
+      }
+      
+      return await response.json();
+    } catch (error) {
+      console.error('Error getting user trades:', error);
+      throw error;
+    }
+  }
+
+  // Get open orders
+  async getOpenOrders(symbol = '') {
+    try {
+      const timestamp = Date.now();
+      const queryString = symbol ? 
+        `symbol=${symbol}USDT&timestamp=${timestamp}` :
+        `timestamp=${timestamp}`;
+      const signature = await this.generateSignature(queryString);
+      
+      const baseUrl = this.testnet ? 
+        'https://testnet.binancefuture.com' : 
+        'https://fapi.binance.com';
+      
+      const response = await fetchWithProxy(
+        `${baseUrl}/fapi/v1/openOrders?${queryString}&signature=${signature}`,
+        {
+          headers: {
+            'X-MBX-APIKEY': this.apiKey,
+            'Content-Type': 'application/json'
+          }
+        }
+      );
+      
+      if (!response.ok) {
+        throw new Error(`Open Orders Error: ${response.status}`);
+      }
+      
+      return await response.json();
+    } catch (error) {
+      console.error('Error getting open orders:', error);
+      throw error;
+    }
+  }
+
   // Get leverage brackets
   async getLeverageBrackets() {
     try {
